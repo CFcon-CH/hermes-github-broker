@@ -507,8 +507,29 @@ def test_a_failure_with_the_brokers_fixed_codes_is_passed_on(config, child, brok
     assert result == {'ok': False, 'error': 'outcome-unknown', 'operationId': child.calls[0].request['operationId'], **extra}
 
 
+@pytest.mark.parametrize('error', ['made-up-error', 'broker-timeout', 'Outcome-unknown', 'outcome-unknown ', ''])
+def test_a_failure_with_an_error_outside_the_brokers_codes_is_broker_failed(config, child, broker, error):
+    def answer(request):
+        return 1, json.dumps({'ok': False, 'error': error, 'operationId': request['operationId']}).encode()
+    child.answer = answer
+    result = json.loads(invoke('github_run_rerun', {'repository': REPO, 'runId': 5}, config(settings(broker))))
+    assert result == {'ok': False, 'error': 'broker-failed', 'operationId': child.calls[0].request['operationId']}
+    assert error not in result.values()
+
+
+@pytest.mark.parametrize('error', runner.CODES['errors'])
+def test_a_failure_with_any_of_the_brokers_errors_is_passed_on_unchanged(config, child, broker, error):
+    def answer(request):
+        return 1, json.dumps({'ok': False, 'error': error, 'operationId': request['operationId']}).encode()
+    child.answer = answer
+    result = json.loads(invoke('github_run_rerun', {'repository': REPO, 'runId': 5}, config(settings(broker))))
+    assert result == {'ok': False, 'error': error, 'operationId': child.calls[0].request['operationId']}
+
+
 def test_the_receipt_codes_are_the_shipped_brokers():
     """broker/contract.test.mts holds receipt-codes.json equal to the broker's own lists."""
     assert runner.CODE_FIELDS['result'] == {'deleted', 'absent'}
+    assert {'outcome-unknown', 'transport-failed'} <= runner.CODE_FIELDS['error'] <= runner.CODE_FIELDS['cause']
+    assert not {'broker-failed', 'broker-timeout', 'broker-unavailable', 'plugin-error'} & runner.CODE_FIELDS['error']
     assert {'head-moved', 'checks-not-green'} <= runner.CODE_FIELDS['reason'] < runner.CODE_FIELDS['cause']
     assert {'receipt-write', 'other', 'outcome-unknown'} <= runner.CODE_FIELDS['cause']
