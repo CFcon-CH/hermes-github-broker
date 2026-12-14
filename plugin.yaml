@@ -33,12 +33,12 @@ config_schema:
     type: str
     default: node
     label: Node.js executable
-    description: Node.js ^22.18 or >=23.6 that runs the broker. A name is looked up on PATH.
+    description: Absolute path of Node.js ^22.18 or >=23.6 that runs the broker. The default node is looked up on PATH once per call and run by its absolute path; any other relative value is refused.
   broker_dir:
     type: str
     default: ""
     label: Broker directory
-    description: Directory that holds github-<identity>.mts. Empty uses the broker folder shipped with this plugin.
+    description: Absolute local directory that holds github-<identity>.mts. Empty uses the broker folder shipped with this plugin. A relative, UNC or device path is refused.
   timeout_seconds:
     type: int
     default: 300

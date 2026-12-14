@@ -44,7 +44,7 @@ Every tool takes `repository` (`owner/name`). Write tools get a fresh UUID v4
 | `github_issue_create` | `issue.create` | required `title`; optional `body`, `labels` |
 | `github_issue_comment` | `issue.comment` | required `issueNumber`, `body` |
 | `github_issue_update` | `issue.update` | required `issueNumber`; at least one of `title`, `body`, `state`, `stateReason` |
-| `github_branch_push` | `branch.push` | required `checkout` (absolute path of the local clone), `branch`, `sha` |
+| `github_branch_push` | `branch.push` | required `checkout` (absolute local path of the clone; no UNC or device path), `branch`, `sha` |
 | `github_pr_create` | `pr.create` | required `head`, `base`, `title`; optional `body`, `draft`, `labels` |
 | `github_pr_update` | `pr.update` | required `prNumber`; at least one of `title`, `body`, `state`, `base` |
 | `github_pr_comment` | `pr.comment` | required `prNumber`, `body` |
@@ -54,13 +54,19 @@ Every tool takes `repository` (`owner/name`). Write tools get a fresh UUID v4
 | `github_run_cancel` | `run.cancel` | required `runId` |
 | `github_branch_delete` | `branch.delete` | required `branch`, `sha` (the branch head), `prNumber` (a closed PR of that branch) |
 
-A tool returns the broker's receipt verbatim, for example
+A tool returns the broker's receipt, for example
 `{"ok":true,"operationId":"…","runtime":"claude","repository":"example/project","issueNumber":7,"targetId":90,"status":"verified","attribution":"bot-author","bot":"example-claude-app[bot]"}`,
-or a failure `{"ok":false,"error":"<code>"}` with fixed codes. The plugin adds
+or a failure `{"ok":false,"error":"<code>"}` with fixed codes. The plugin passes on
+only the documented receipt fields (`ok`, `error`, `reason`, `cause`, `operationId`,
+`runtime`, `repository`, `operation`, `name`, `email`, `issueNumber`, `branch`, `sha`,
+`prNumber`, `targetId`, `runId`, `attempt`, `mergeSha`, `result`, `status`,
+`attribution`, `bot`), never the broker's stderr, and accepts a receipt only when it is
+one JSON object of at most 64 KiB whose `ok` agrees with the exit code (0 exactly when
+`ok`) and whose `operationId` is the request's. The plugin adds
 its own codes: `identity-not-configured` (the profile has no identity; the broker
 is not started), `invalid-request`, `invalid-settings`, `broker-unavailable`,
-`broker-timeout` (with the `operationId`, to verify later), `broker-failed` and
-`plugin-error`.
+`broker-timeout` (with the `operationId`, to verify later; the broker and every
+process it started are stopped), `broker-failed` and `plugin-error`.
 
 To commit as the bot, call `github_identity` and commit with
 `git -c user.name=<name> -c user.email=<email> commit`; `branch.push` refuses
@@ -200,8 +206,8 @@ plugins:
     github-broker:
       settings:
         identity: claude        # claude, codex, qwen or none
-        node_path: node         # optional: Node executable
-        broker_dir: ""          # optional: empty uses the shipped broker/
+        node_path: node         # optional: absolute Node path; node is looked up on PATH
+        broker_dir: ""          # optional: absolute path; empty uses the shipped broker/
         timeout_seconds: 300    # optional: 1 to 3600
 ```
 
@@ -228,8 +234,15 @@ returns the bot's name and email; then try a harmless write such as
 - Repository content, policy and receipts are trusted local state; requests from
   the agent never widen the policy. Private repositories are refused.
 - The plugin passes no command-line arguments to the broker (the broker refuses
-  any), uses no shell, and drops `GH_TOKEN`, `GITHUB_TOKEN`,
-  `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` from the child environment.
+  any) and uses no shell. It starts Node by absolute path with a constructed
+  environment, never the inherited one: nothing on POSIX, and `SystemRoot` and
+  `WINDIR` (`C:\Windows`) on Windows, which Windows programs need. So no
+  `NODE_OPTIONS`, loader, proxy, CA or TLS setting and no GitHub token reaches the
+  process that reads the key. The broker needs no variable: it takes its home from the
+  OS account, git from fixed paths, and builds every git child's environment itself.
+- The broker runs in its own process group (Windows: process group, stopped with
+  `taskkill /T /F`); on a timeout or an oversized answer the plugin stops it and
+  every process it started.
 
 ## Development
 
@@ -241,9 +254,10 @@ python -m pip install pytest pytest-cov
 python -m pytest    # 100 % line and branch coverage of __init__.py and plugin/
 ```
 
-The Python end-to-end tests run the real broker with a synthetic OS account home
-injected through a test-only Node preload; they need Node on `PATH` and are
-skipped without it.
+The Python end-to-end tests run the real broker with a synthetic OS account home.
+The plugin forwards no `NODE_OPTIONS`, so each test sets `broker_dir` to its own
+directory of test-only bootstrap entrypoints that replace `os.userInfo()` and then
+start the real entrypoint; they need Node on `PATH` and are skipped without it.
 
 ## License
 
