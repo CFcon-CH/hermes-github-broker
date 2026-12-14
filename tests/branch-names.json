@@ -1,0 +1,9 @@
+{
+  "comment": "Branch names and whether the broker's refName() admits them. The plugin's branch schema (plugin/schemas.py) and the broker (broker/contract.mts) are both tested against this one list.",
+  "cases": [
+    ["feat/x", true], ["v1.2", true], ["a", true], ["a_b-c", true], ["HEADS", true], ["x/HEAD", true], ["a.lockx", true], ["a.lock.b", true],
+    ["", false], ["HEAD", false], [".", false], ["..", false], ["-x", false], [".x", false], ["/x", false], ["_x", false],
+    ["a b", false], ["a~b", false], ["a:b", false], ["a..b", false], ["a//b", false], ["a/.b", false],
+    ["a.lock", false], ["a.lock/b", false], ["x/y.lock", false], ["a/", false], ["a.", false], ["feat/x/", false], ["feat/x.", false]
+  ]
+}

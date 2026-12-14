@@ -1,11 +1,12 @@
 """Tool schemas follow the broker contract and the manifest."""
+import json
 import re
 import uuid
 
 import pytest
 
 from conftest import ROOT
-from plugin.schemas import FIELDS, REPOSITORY, TOOLS, schema
+from plugin.schemas import FIELDS, MAX_BODY_BYTES, REPOSITORY, TOOLS, schema
 
 OPERATIONS = {
     'identity', 'verify', 'issue.create', 'issue.comment', 'issue.update', 'branch.push', 'pr.create', 'pr.update',
@@ -54,12 +55,24 @@ def test_repository_matches_the_broker_slug(value, expected):
     assert matches(REPOSITORY, value) is expected
 
 
-@pytest.mark.parametrize('value, expected', [
-    ('feat/x', True), ('v1.2', True), ('-x', False), ('.x', False), ('/x', False), ('a b', False), ('a~b', False),
-])
+# The same list tests the broker's refName() (broker/contract.test.mts).
+BRANCH_NAMES = json.loads((ROOT / 'tests' / 'branch-names.json').read_text(encoding='utf-8'))['cases']
+
+
+@pytest.mark.parametrize('value, expected', BRANCH_NAMES)
 def test_branch_matches_the_broker_ref_name(value, expected):
-    assert matches(FIELDS['branch'], value) is expected
-    assert FIELDS['branch']['maxLength'] == 200
+    field = FIELDS['branch']
+    assert (matches(field, value) and field['minLength'] <= len(value) <= field['maxLength']) is expected
+
+
+def test_branch_length_is_the_brokers():
+    assert (FIELDS['branch']['minLength'], FIELDS['branch']['maxLength']) == (1, 200)
+    assert matches(FIELDS['branch'], 'x' * 201), 'the pattern leaves the length to maxLength'
+
+
+def test_the_body_limit_is_counted_in_utf8_bytes_by_the_runner():
+    assert FIELDS['body']['maxLength'] == MAX_BODY_BYTES == 32768
+    assert 'UTF-8' in FIELDS['body']['description']
 
 
 @pytest.mark.parametrize('value, expected', [
