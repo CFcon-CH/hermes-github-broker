@@ -1,0 +1,20 @@
+# Report repository-relative file names under one empty <source>, so Sonar maps the
+# root __init__.py and plugin/__init__.py unambiguously. source = . would add a second
+# source root. The ./ prefix anchors the patterns at the repository root; a bare
+# __init__.py would match every package __init__.py, stdlib included.
+[run]
+branch = True
+relative_files = True
+include =
+    ./__init__.py
+    ./plugin/*
+omit =
+    ./tests/*
+
+[report]
+fail_under = 100
+show_missing = True
+skip_covered = False
+
+[xml]
+output = coverage.xml
