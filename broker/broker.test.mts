@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { TestContext } from 'node:test';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { generateKeyPairSync, randomUUID, verify } from 'node:crypto';
 import { run as claude } from './github-claude.mts';
 import { run as codex } from './github-codex.mts';
+import { privateTree } from './flow.fixture.mts';
 const pair=generateKeyPairSync('rsa',{modulusLength:2048});
 const key=pair.privateKey.export({type:'pkcs8',format:'pem'});
 const now=Date.now();
-function fixture(t: {after:(fn:()=>void)=>void}, selected:'claude'|'codex', moduleLabels?:unknown) {
-  const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'github-broker-functional-')));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+function fixture(t:TestContext, selected:'claude'|'codex', moduleLabels?:unknown) {
+  const {root,refuse}=privateTree(t,'github-broker-functional-');
   fs.mkdirSync(path.join(root,'keys'),{mode:0o700});
   const runtimes=Object.fromEntries(['claude','codex'].map((runtime,i)=>[runtime,{appId:11+i,clientId:`Iv.synthetic${i}`,botId:33+i,botLogin:`synthetic${i}[bot]`,installationId:44+i,keyRef:`synthetic${i}.pem`,operations:['issue.create','issue.comment','issue.update'],repositories:[{slug:'example/project',id:55,...(moduleLabels===undefined?{}:{moduleLabels})}]}]));
   const identity=runtimes[selected];fs.writeFileSync(path.join(root,'policy.json'),JSON.stringify({version:1,enabled:true,runtimes}),{mode:0o600});
@@ -45,7 +46,7 @@ function fixture(t: {after:(fn:()=>void)=>void}, selected:'claude'|'codex', modu
     const item=endpoint.includes('/comments/')?comment:issue;
     return Response.json({...item,...(control.wrongTarget?{id:999}:{}),...(control.wrongAssociation?{repository_url:'https://api.github.com/repos/other/project',issue_url:'https://api.github.com/repos/other/project/issues/7'}:{}),...(control.wrongFields?{title:'Wrong',body:'Wrong'}:{}),...(control.pr?{pull_request:{url:'synthetic'}}:{}),...(control.wrongActor?{user:{id:999,login:'wrong[bot]',type:'Bot'}}:{})});
   };
-  return {root,fetch:fetcher,now:()=>now,calls,control};
+  return {root,fetch:fetcher,now:()=>now,calls,control,refuse};
 }
 for(const [runtime,run] of [['claude',claude],['codex',codex]] as const) {
   for(const operation of ['issue.create','issue.comment','issue.update'] as const) test(`${runtime} actual entrypoint ${operation} uses production signing, loader and exact readback`,async(t)=>{
@@ -123,7 +124,7 @@ for(const [runtime,run] of [['claude',claude],['codex',codex]] as const) {
     const f=fixture(t,runtime),operationId=randomUUID();assert.equal((await run(JSON.stringify({operationId,repository:'example/project',operation:'issue.create',title:'Synthetic'}),f)).ok,true);
     const policyFile=path.join(f.root,'policy.json'),p=JSON.parse(fs.readFileSync(policyFile,'utf8')),dir=path.join(f.root,'receipts'),file=path.join(dir,fs.readdirSync(dir)[0]);
     if(kind==='disabled')p.enabled=false;if(kind==='unauthorized')p.runtimes[runtime].repositories=[{slug:'other/project',id:55}];if(kind==='app-namespace')p.runtimes[runtime].appId=999;fs.writeFileSync(policyFile,JSON.stringify(p));
-    if(kind==='malformed')fs.writeFileSync(file,'{"secret":"secret-canary"}');if(kind==='unsafe')fs.chmodSync(file,0o644);
+    if(kind==='malformed')fs.writeFileSync(file,'{"secret":"secret-canary"}');if(kind==='unsafe'){fs.chmodSync(file,0o644);f.refuse(file);}
     const before=fs.readFileSync(file,'utf8'),count=f.calls.length,selected=kind==='other-runtime'?(runtime==='claude'?codex:claude):run;
     const result=await selected(JSON.stringify({operationId,repository:'example/project',operation:'verify'}),f);assert.equal(result.ok,false);for(const field of ['targetId','issueNumber','status','attribution'])assert.equal(result[field],undefined);assert.equal(f.calls.length,count);assert.equal(fs.readFileSync(file,'utf8'),before);
   });

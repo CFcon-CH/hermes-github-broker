@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import { checkWindowsAccess, WINDOWS_ACL_EVALUATOR, WINDOWS_ACL_SCRIPT } from './windows-access.mts';
+import { privateTree } from './flow.fixture.mts';
 const target='C:\\Users\\Synthetic\\.hermes\\github-broker\\keys\\selected.pem';
 const root='C:\\Users\\Synthetic\\.hermes\\github-broker';
 test('Windows adapter bounds the fixed native invocation and keeps paths on stdin',()=>{
@@ -17,6 +20,15 @@ test('Windows adapter bounds the fixed native invocation and keeps paths on stdi
 test('Windows launch, stderr, timeout, malformed and missing status all fail closed',()=>{
   for(const result of [{status:1,signal:null,stdout:'ok',stderr:''},{status:0,signal:null,stdout:'ok',stderr:'secret-canary'},{status:0,signal:null,stdout:'',stderr:''},{status:0,signal:null,stdout:'{"ok":true}',stderr:''},{status:null,signal:'SIGTERM' as const,stdout:'',stderr:''}]) assert.throws(()=>checkWindowsAccess(target,root,()=>result),{message:'key-access-denied'});
   assert.throws(()=>checkWindowsAccess(target,root,()=>{throw new Error('private-canary');}),{message:'key-access-denied'});
+});
+test('Windows accepts only a private root with the canonical .hermes\\github-broker name, before any subprocess',()=>{
+  // A bare temporary directory, the old .kherep layout or a lookalike name is refused before the probe:
+  // test fixtures must build <tmp>\\...\\.hermes\\github-broker, as privateTree in flow.fixture.mts does.
+  const temp='C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\github-broker-functional-AbC123';
+  for(const bad of [temp,'C:\\Users\\Synthetic\\.kherep\\github-broker','C:\\Users\\Synthetic\\.hermes\\github-broker-old','C:\\Users\\Synthetic\\hermes\\github-broker']) assert.throws(()=>checkWindowsAccess(`${bad}\\policy.json`,bad,()=>{assert.fail('must not launch');}),{message:'key-access-denied'},bad);
+  for(const good of [`${temp}\\.hermes\\github-broker`,'C:\\Users\\Synthetic\\.HERMES\\GitHub-Broker']) {
+    let calls=0;checkWindowsAccess(`${good}\\policy.json`,good,()=>{calls++;return {status:0,signal:null,stdout:'ok',stderr:''};});assert.equal(calls,1,good);
+  }
 });
 test('Windows rejects UNC, alternate streams, relative and outside-root paths before subprocess',()=>{
   for(const bad of ['\\\\server\\share\\key.pem',`${target}:stream`,'relative.pem','C:\\other\\key.pem']) assert.throws(()=>checkWindowsAccess(bad,root,()=>{assert.fail('must not launch');}),{message:'key-access-denied'});
@@ -160,4 +172,16 @@ test('private tree rules are unchanged',{skip},()=>{
   const unprotectedFile:Shape={owner:ME,control:UNPROTECTED,aces:[ace(ME,0,RX)]};
   assert.equal(evaluate(unprotectedFile,{private:true,directory:false,receiptFile:true}),'ok','receipt file may inherit');
   assert.equal(evaluate(unprotectedFile,{private:true,directory:false}),'refused','other private file may not');
+});
+test('the privateTree fixture answers the Windows probe inside its canonical tree only',t=>{
+  // Runs the fixture's Windows branch on any host: only the answer logic is checked here.
+  const platform=Object.getOwnPropertyDescriptor(process,'platform')!;
+  Object.defineProperty(process,'platform',{...platform,value:'win32'});t.after(()=>Object.defineProperty(process,'platform',platform));
+  const {base,root,refuse}=privateTree(t,'github-broker-tree-');
+  assert.equal(path.basename(path.dirname(root)),'.hermes');assert.equal(path.basename(root),'github-broker');assert.ok(fs.statSync(path.join(root,'receipts')).isDirectory());
+  const probe=(input:string)=>childProcess.spawnSync(POWERSHELL,[],{input,encoding:'utf8'}).stdout;
+  const key=path.join(root,'keys','selected.pem');
+  assert.equal(probe(root),'ok');assert.equal(probe(key),'ok');assert.equal(probe(base),'refused');assert.equal(probe(`${root}-old`),'refused');
+  const release=refuse(key);assert.equal(probe(key),'refused');assert.equal(probe(root),'ok');release();assert.equal(probe(key),'ok');
+  assert.equal(childProcess.spawnSync(process.execPath,['-e','process.stdout.write("passthrough")'],{encoding:'utf8'}).stdout,'passthrough');
 });

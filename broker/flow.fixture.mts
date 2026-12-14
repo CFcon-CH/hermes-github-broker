@@ -7,6 +7,7 @@ import path from 'node:path';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { generateKeyPairSync, verify } from 'node:crypto';
+import type { TestContext } from 'node:test';
 export const TOKEN = 'synthetic-memory-only';
 export const pair = generateKeyPairSync('rsa',{modulusLength:2048});
 const key = pair.privateKey.export({type:'pkcs8',format:'pem'});
@@ -23,6 +24,35 @@ export function stubWindowsAcl():void {
     ? {status:0,signal:null,stdout:'ok',stderr:'',pid:0,output:[]}
     : Reflect.apply(original,childProcess,[command,...rest])) as typeof childProcess.spawnSync;
   syncBuiltinESMExports();
+}
+/**
+ * A synthetic private tree `<tmp>/<prefix>XXXXXX/.hermes/github-broker`: the Windows path
+ * check accepts only a private root with that canonical name, so a bare temporary
+ * directory is refused there before any ACL is read. On Windows this test's fixed
+ * PowerShell ACL probe answers 'ok' for a path inside the tree (control-flow evidence,
+ * never ACL evidence) and 'refused' for a path passed to `refuse`, which stands in for
+ * the unsafe ACL a POSIX test sets with a mode; `refuse` returns its release. The broker
+ * never creates a receipt directory on Windows, so the tree provisions one there unless
+ * `windowsReceipts` is false. POSIX runs keep the real mode checks and `refuse` is inert.
+ */
+export function privateTree(t:TestContext, prefix:string, {windowsReceipts=true}={}):{base:string;root:string;refuse:(target:string)=>()=>void} {
+  const base=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),prefix)));t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+  const root=path.join(base,'.hermes','github-broker');
+  fs.mkdirSync(root,{recursive:true,mode:0o700});
+  for (const dir of [path.join(base,'.hermes'),root]) fs.chmodSync(dir,0o700);
+  const refused=new Set<string>();
+  if (process.platform==='win32') {
+    if (windowsReceipts) fs.mkdirSync(path.join(root,'receipts'),{mode:0o700});
+    const original=childProcess.spawnSync;
+    const stub=t.mock.method(childProcess,'spawnSync',(command:string,args:string[],options:{input?:unknown}) => {
+      if (!/\\powershell\.exe$/i.test(String(command))) return Reflect.apply(original,childProcess,[command,args,options]);
+      const target=String(options?.input), inside=target===root || target.startsWith(root+path.sep);
+      return inside && !refused.has(target) ? {status:0,signal:null,stdout:'ok',stderr:''} : {status:1,signal:null,stdout:'refused',stderr:''};
+    });
+    syncBuiltinESMExports();
+    t.after(()=>{stub.mock.restore();syncBuiltinESMExports();});
+  }
+  return {base,root,refuse:target=>{refused.add(target);return ()=>{refused.delete(target);};}};
 }
 /** Passes c8's coverage directory to a child process, so subprocess runs count toward coverage. */
 export const coverageEnv = ():Record<string,string> => process.env.NODE_V8_COVERAGE ? {NODE_V8_COVERAGE:process.env.NODE_V8_COVERAGE} : {};
