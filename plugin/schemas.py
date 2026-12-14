@@ -8,15 +8,19 @@ REPOSITORY = {
 }
 NUMBER = {'type': 'integer', 'minimum': 1}
 SHA = {'type': 'string', 'pattern': '^[0-9a-f]{40}$'}
-# The broker's refName() also refuses HEAD, "..", "//", "/.", a ".lock" component and a trailing "/" or ".".
+# The broker's refName(): a letter or digit first; no HEAD, "..", "//", "/.", ".lock" component or
+# trailing "/" or "."; at most 200 characters. Lookaheads only, no lookbehind, for any ECMA-262 validator.
 BRANCH = {
     'type': 'string',
     'minLength': 1,
     'maxLength': 200,
-    'pattern': '^[A-Za-z0-9][A-Za-z0-9._/-]*$',
+    'pattern': r'^(?!HEAD$)(?!.*(?:\.\.|//|/\.|\.lock(?:/|$)))[A-Za-z0-9](?:[A-Za-z0-9._/-]*[A-Za-z0-9_-])?$',
     'description': 'Plain branch name of the same repository (no owner prefix, refs/ prefix or "..").',
 }
-TEXT = {'type': 'string', 'maxLength': 32768, 'description': 'Markdown body, at most 32 KiB.'}
+# The broker limits a body to 32 KiB of UTF-8. JSON Schema's maxLength counts characters only, so it
+# is the looser bound here; the runner enforces the byte limit before the broker starts.
+MAX_BODY_BYTES = 32768
+TEXT = {'type': 'string', 'maxLength': MAX_BODY_BYTES, 'description': 'Markdown body, at most 32 KiB of UTF-8.'}
 
 FIELDS = {
     'title': {'type': 'string', 'minLength': 1, 'maxLength': 256, 'description': 'Title, at most 256 characters.'},

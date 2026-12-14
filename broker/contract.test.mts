@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import fs from 'node:fs';
 const id = '550e8400-e29b-41d4-a716-446655440000';
 test('strict bounded contract refuses overrides and accepts explicit writes', async () => {
   const { parseRequest } = await import('./contract.mts');
@@ -56,4 +57,11 @@ test('enum and sha fields take strings only, never a one-element array', async (
   }
   const merge = { operationId: id, repository: 'example/project', operation: 'pr.merge', prNumber: 7, sha: ['a'.repeat(40)] };
   assert.throws(() => parseRequest(JSON.stringify(merge)), /invalid-request/);
+});
+test('refName admits exactly the branch names of the list the plugin schema is tested against', async () => {
+  const { refName } = await import('./contract.mts');
+  const { cases } = JSON.parse(fs.readFileSync(new URL('../tests/branch-names.json', import.meta.url), 'utf8')) as { cases: [string, boolean][] };
+  for (const [name, expected] of cases) assert.equal(refName(name), expected, name);
+  assert.equal(refName('x'.repeat(200)), true);
+  assert.equal(refName('x'.repeat(201)), false);
 });
