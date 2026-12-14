@@ -1,0 +1,152 @@
+# GitHub broker architecture
+
+```mermaid
+flowchart LR
+  claude[Constant Claude CLI] --> contract[Bounded stdin contract]
+  codex[Constant Codex CLI] --> contract
+  qwen[Constant Qwen CLI] --> contract
+  contract --> policy[Canonical default-off runtime policy]
+  policy -->|identity| commit[Bot name and noreply email, no key or network]
+  policy --> mode{Operation}
+  mode -->|mutation| admission[Exclusive durable operation admission]
+  mode -->|verify| snapshot[Protected existing snapshot, no lock or state writes]
+  snapshot --> key
+  admission --> key[Selected protected key loader]
+  key --> auth[RS256 JWT and App/installation identity]
+  auth --> token[One repository token with the operation's exact permissions, in memory]
+  token --> route{Operation}
+  route -->|mutation| target[Public repository and target preflight]
+  route -->|verify| readback
+  target --> intent[Durable write-ahead receipt]
+  intent --> write[One fixed issue, pull request, Ready, merge, branch delete or run operation]
+  intent -->|branch.push| push[Fixed git push from a clean repository under the broker root, constructed environment, nonce in the git child only]
+  push --> helper[Runtime credential helper: pending locked receipt under 120 s, one grant redeemed by the nonce]
+  helper --> ctoken[Contents-write token to git's pipe only]
+  ctoken --> ids
+  write --> ids[Persist known IDs]
+  ids --> readback[Exact target and field readback]
+  readback --> safe[Fresh verified result, checked IDs only]
+```
+
+`broker.mts` runs one flow for every operation: policy, admission, key,
+authentication with the exact permission set from `operations.mts`, then the
+operation's handler for preflight, mutation, known IDs, readback and public IDs.
+`issues.mts`, `pulls.mts`, `ready.mts`, `merge.mts`, `branch-delete.mts`,
+`runs.mts` and `git-push.mts` are those handlers.
+`branch-delete.mts` reads the pull requests with the branch as head, those with it
+as base, the active rules, the saved `refs/pull/<n>/head` and, last, the branch;
+each refusal is `target-refused` with a fixed reason from `RefusalReason` in
+`contract.mts`. It marks the receipt known before its one `DELETE` of the branch
+ref and reads back the ref as absent. Its handler declares `requests: 12`
+against the default limit of ten. `transport.mts` admits `DELETE` only for
+a `git/refs/heads/` path. It returns a JSON array as `items` in explicit
+list mode, and admits a separate fixed Actions list route for Ready.
+Every transport failure stays `transport-failed`; the thrown `BrokerError`
+also carries a fixed `detail` (HTTP status class, network, timeout, redirect,
+oversized or bad JSON). `ready.mts` sets a fixed GraphQL or `ready-unconfirmed`
+detail on its `outcome-unknown`. When the mutation step fails, `broker.mts` keeps
+`outcome-unknown` and adds `cause`: `receipt-write` if a receipt write failed,
+otherwise the inner error's detail, refusal reason or code (`causeOf` in
+`contract.mts`), and `other` for a non-broker exception.
+`merge.mts` checks the pull request once (open, unmerged, not a draft, default-branch
+base, same-repository head at the request SHA, `mergeable` true), marks the
+receipt known before its one `PUT .../pulls/{n}/merge`, so a lost answer is
+settled by readback and never by a second PUT, and reads back `merged` by the
+bot at the receipt SHA. It evaluates no checks, reviews or rulesets: GitHub's
+branch rules enforce them at merge time.
+`ready.mts` binds an open same-repository draft to its head and base, selects
+the latest matching run of the opted-in `pull_request` workflow and requires a
+successful run with an exact PR association. The operation's token reads both
+check runs and commit statuses, and also carries `contents: write`: an
+undocumented hypothesis for Ready on a PR another App authored (README). A fixed GraphQL query on the bound PR node
+checks the head rollup and reads up to 25 manual or successful automatic base
+changes since one second before the run was created. Incomplete timeline data
+and base changes at or after creation refuse admission. The pending receipt
+stores the original run time for the same GraphQL check immediately before the
+fixed Ready mutation. `transport.mts` admits only these two documents to
+`POST /graphql`, with exact variable shapes. The Ready handler allows up to
+13 requests, including authentication, the two checks and independent REST
+readback after the returned PR is verified.
+`git-push.mts` also owns the local preflight (local commit, fast-forward, default
+and `v*` branches, bot authorship of every new commit, no `.github/workflows`
+path) and the fixed push command, run by system Git from a fixed path with a fixed
+child `PATH` (`git-unavailable` when absent). `commit-range.mts` makes the
+preflight's decisions from hash-verified bytes: git only lists and fetches
+objects, Node recomputes the SHA-1 of every commit and of the root and `.github`
+trees it decides on, and derives ancestry, authorship, the fast-forward and the
+workflow check itself, because git does not verify object hashes on read.
+Preflight and push each build a broker-owned clean bare repository (`mkdtemp`
+under the checked private root, removed in `finally`; leftovers older than ten
+minutes are swept) that borrows
+only the checkout's objects through alternates, with commit-graph and bitmaps off,
+and run git there with a constructed environment, so no configuration, hook, ref,
+shallow file, proxy or TLS variable of the session or user applies. The bases of
+the fast-forward and authorship checks come from GitHub's readback only. `credential.mts` is the git credential helper
+behind `github-<runtime>-credential.mts`: it answers only `get` for an
+allowlisted `https://github.com/<slug>.git` while the broker holds the lock of
+that operation's pending `branch.push` receipt admitted within 120 s, redeems
+the push's one grant file (created by `receipt.mts` under the lock for the push's
+duration, holding only the SHA-256 of a nonce that the broker passes in its git
+child's environment alone) with the nonce it finds there, and writes the `contents: write` token only to git's pipe. The broker process never sees that
+token; the helper never sees the broker's.
+`contract.mts` owns strict input and fixed errors; `config.mts` selects canonical
+policy (schema 1 for issue operations, schema 2 for every operation and the
+allowed author bots) and validates runtime/repository scope. The separate repository
+opt-ins are `merge.method` for `pr.merge` and `ready.workflowId` for `pr.ready`.
+An operation without its opt-in returns `policy-invalid`. `broker.mts` enforces
+optional `moduleLabels` on `issue.create` before reading a key. `key-access.mts` composes the metadata-only `windows-access.mts` gate and refuses unsafe
+selected files. The Windows gate's per-level decision is one PowerShell function inside the constant script, so tests can evaluate real descriptors. `auth.mts` signs, constrains installation authentication and validates the public bot numeric ID before mutation. Canonical policy is fixed under the OS-account home, independently of runtime homes and environment selectors.
+`transport.mts` alone constructs fixed GitHub requests. `issues.mts` projects
+payloads and checks targets, fields and bot authors. `receipt.mts` owns atomic
+write-ahead state and non-stealing locks. `broker.mts` composes this production
+path. `cli.mts` owns bounded stdin/output and imports without side effects.
+No repository hook runs in the clean repository, and the broker writes no
+attribution log of its own: the receipt is the only durable record.
+
+Residuals of the push. The nonce closes class A only: A, a process that can only
+start the helper and knows the operationId, gets no token and cannot burn the
+grant. B, a same-account process that can write the receipt directory, can write
+its own grant, receipt and lock and still obtain a token. C, a process that reads
+the broker's git child's variables from process memory, gets the nonce and can
+still obtain a token; so can anything that can read the key. Nothing in the broker
+stops a session running as the same OS account from doing B or C; only a host
+permission rule that allows an agent nothing but the broker entry point does. After a crash mid-push the grant and
+the retained lock remain usable until the 120 s window ends. Forged object bytes
+at push time cost the operation (`outcome-unknown`). The preflight is linear in
+history (refused above 256 MB of commit data) and relies on SHA-1 collision
+resistance in Node, without collision detection. Operator
+`pre-push` hooks, including a system-level `core.hooksPath`, do not run on a
+broker push. The push supports no proxy and no system-level TLS settings (on Git
+for Windows the system `http.sslBackend` no longer applies). Commit-graph files
+are off because git trusts their parent data from an alternate object store.
+The clean repository lives under the broker's private root; on Windows it is safe
+by inheriting the checked root's ACL, not by its own check.
+
+Configuration is trusted operator input, not authority supplied by the caller.
+Private repository content is never an admitted target. The runtime binding
+selects configured identities but cannot defend against arbitrary code executed
+as the same OS account. Update author fields describe the original author, so
+update attribution reports only the authenticated installation context.
+
+The broker is installed as plain source: the `broker/` directory of this
+repository, run by Node type stripping, with entrypoints and credential helpers
+side by side. No installer creates policy or reads a key. Source and mock
+readiness does not establish a native installation or live App acceptance.
+
+Explicit verify reads the existing protected receipt snapshot before using the
+same current authentication and exact target-readback functions. It acquires no
+mutation lease and performs no persistence. A missing directory/receipt refuses;
+pending stays outcome-unknown with no provider work. A failed reader emits no
+saved IDs. A successful reader leaves durable known/verified bytes and any
+retained writer lock unchanged, so it cannot overwrite a newer writer result.
+A reader observing an atomic replacement either gets a complete checked snapshot
+or refuses; no automatic retry or weakened protected-read check is added.
+
+Mutation admission, write-ahead/no-replay and exclusive locks remain unchanged;
+version 2 receipts add the operation kind and public targets. A push is
+idempotent at the provider, but a failed push still stays pending and is never
+replayed under the same operationId.
+The namespace is still runtime/App/repository/operationId. Authentication and
+numeric repository checks use current policy; version 1 receipts do not prove
+historical installation/policy equality. Fresh per-call verification is not a
+re-stamp of historical local state or perpetual target equality.

@@ -1,0 +1,26 @@
+{
+  "name": "hermes-github-broker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "GitHub App broker for Hermes Agent. TypeScript runs directly on Node (type stripping, no build); tsc is the type check only.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": "^22.18.0 || >=23.6.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "c8 node --test \"broker/*.test.mts\""
+  },
+  "devDependencies": {
+    "@types/node": "24.13.3",
+    "c8": "12.0.0",
+    "typescript": "6.0.3"
+  },
+  "overrides": {
+    "test-exclude": {
+      "glob": "14.0.7",
+      "minimatch": "11.0.10"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "all": true,
+  "extension": [".mts"],
+  "src": ["broker"],
+  "include": ["broker/**/*.mts"],
+  "exclude": ["broker/**/*.test.mts", "broker/**/*.fixture.mts"],
+  "reporter": ["text-summary", "text", "lcov"],
+  "report-dir": "coverage",
+  "check-coverage": true,
+  "lines": 100,
+  "branches": 100,
+  "functions": 100,
+  "statements": 100
+}
