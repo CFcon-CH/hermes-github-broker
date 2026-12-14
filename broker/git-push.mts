@@ -168,7 +168,8 @@ export async function brokerPush(c:Context, objects:boolean, refspec:string, lea
     // No repository hook runs here: the clean repository has none and no hooksPath.
     // The grant's nonce exists only in this child's environment, never in argv or a file.
     const {nonce,revoke}=c.permit();
-    try { return await run(repo.dir,['--git-dir',repo.dir,...pushArgs(helper,url,refspec,lease)],{...cleanEnv(repo.dir),HERMES_BROKER_PUSH_GRANT:nonce}); }
+    // Tests may replace the git child (push.git) to prove a refused operation never reaches it.
+    try { return await (c.deps.push?.git ?? run)(repo.dir,['--git-dir',repo.dir,...pushArgs(helper,url,refspec,lease)],{...cleanEnv(repo.dir),HERMES_BROKER_PUSH_GRANT:nonce}); }
     finally { revoke(); }
   } finally { repo.dispose(); }
 }
