@@ -43,9 +43,9 @@ config_schema:
     type: int
     default: 300
     label: Timeout (seconds)
-    description: Upper bound for one broker call, 1 to 3600.
+    description: Broker execution deadline in seconds, 1 to 3600. When it passes, stopping the broker's process tree may add a bounded cleanup time (at most about 40 seconds; taskkill up to 30 on Windows, then 5 for the child and 5 for its output pipe) before the call returns broker-timeout.
   checkout_roots:
     type: list
     default: []
     label: Allowed checkout roots
-    description: Optional absolute local directories. When set, github_branch_push accepts only a checkout inside one of them, judged from the path string before any filesystem access and again after resolving links (case-insensitive on Windows). Empty allows any local absolute checkout.
+    description: Optional absolute local directories. When set, github_branch_push accepts only a checkout inside one of them, judged from the path string before any filesystem access and again after resolving links (case-insensitive on Windows). Empty allows any local absolute checkout. A checkout path with a '..' component is always refused.

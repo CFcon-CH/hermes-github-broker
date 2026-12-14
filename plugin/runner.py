@@ -57,6 +57,18 @@ SUCCESS_FIELDS = {
     'run.rerun': RUN, 'run.cancel': RUN,
     'branch.delete': (*VERIFIED, 'operation', 'branch', 'sha', 'prNumber', 'result'),
 }
+# Number.MAX_SAFE_INTEGER: the broker takes a number only as a positive safe integer.
+MAX_SAFE = 2**53 - 1
+# The request's numeric targets; a receipt's numeric fields.
+NUMBERS = ('issueNumber', 'prNumber', 'runId')
+POSITIVE = (*NUMBERS, 'targetId', 'attempt')
+# The broker's fixed codes (shared with its tests): a receipt's reason, cause and result take no other value.
+CODES = json.loads((DEFAULT_BROKER_DIR / 'receipt-codes.json').read_text(encoding='utf-8'))
+CODE_FIELDS = {
+    'reason': frozenset(CODES['reasons']),
+    'cause': frozenset(CODES['errors'] + CODES['reasons'] + CODES['details'] + CODES['causes']),
+    'result': frozenset(CODES['results']),
+}
 
 
 class ChildFailed(Exception):
@@ -104,10 +116,13 @@ def local_path(value, kind: str):
 def checkout_path(value, roots: list):
     """The real checkout directory, inside one of `roots` when roots are configured, or None.
 
-    Without roots any local absolute directory counts. With roots the string must lie inside one
-    before any filesystem access, and the resolved path inside a resolved root after it.
+    Without roots any local absolute directory counts. A '..' component is refused before any
+    filesystem access: the OS resolves it after the links before it, the string check before them.
+    With roots the string must lie inside one before any filesystem access, and the resolved path
+    inside a resolved root after it.
     """
-    if not local_absolute(value) or roots and not any(inside(value, root) for root in roots):
+    if (not local_absolute(value) or '..' in re.split(r'[\\/]', value)
+            or roots and not any(inside(value, root) for root in roots)):
         return None
     real = local_path(value, 'dir')
     if real is None or not roots:
@@ -143,6 +158,18 @@ def child_env(windows: bool = WINDOWS) -> dict:
     loader, no proxy, CA or TLS setting, no GitHub token.
     """
     return {'SystemRoot': SYSTEM_ROOT, 'WINDIR': SYSTEM_ROOT} if windows else {}
+
+
+def positive(value) -> bool:
+    """A positive safe integer, never a bool or a float."""
+    return type(value) is int and 1 <= value <= MAX_SAFE
+
+
+def number(value):
+    """A request number as the broker reads it: a positive safe integer, an integral float (7.0) as 7; else None."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return value if positive(value) else None
 
 
 def build_request(operation: str, args: dict) -> dict:
@@ -184,7 +211,10 @@ def kill_tree(process, windows: bool = WINDOWS) -> bool:
     except (OSError, subprocess.SubprocessError):
         stopped = False
     if not stopped:
-        process.kill()
+        try:
+            process.kill()
+        except OSError:
+            pass  # Already reported: the answer is False, the teardown incomplete.
     return stopped
 
 
@@ -268,7 +298,10 @@ def prepare(tool: str, args, get_config):
     # never looked up on PATH.
     if not valid_settings(node_setting, broker_setting, timeout, roots):
         return refusal('invalid-settings')
-    request = build_request(operation, args)
+    numbers = {key: number(args[key]) for key in NUMBERS if key in args}
+    if None in numbers.values():
+        return refusal('invalid-request')
+    request = build_request(operation, {**args, **numbers})
     data = encode_request(request)
     if data is None:
         return refusal('invalid-request')
@@ -311,7 +344,8 @@ def receipt(stdout: bytes, code: int, request: dict, runtime: str):
     `operationId` is this request's (the broker reports it in lowercase) and required whenever ok,
     whose `runtime` is this profile's identity, whose repository, operation and targets repeat the
     request's where it names them, which names an error code whenever not ok, every field a
-    success of its operation names whenever ok, and whose public fields are plain values.
+    success of its operation names whenever ok, and whose public fields are plain values: numbers
+    positive safe integers, reason, cause and result one of the broker's fixed codes.
     """
     try:
         parsed = json.loads(stdout.decode('utf-8'))
@@ -323,6 +357,9 @@ def receipt(stdout: bytes, code: int, request: dict, runtime: str):
     public = {key: parsed[key] for key in PUBLIC_FIELDS if key in parsed}
     required = ('operationId', 'runtime', 'repository', *SUCCESS_FIELDS[request['operation']]) if ok else ('error',)
     if not all(key in public for key in required) or not all(isinstance(value, (str, int, bool)) for value in public.values()):
+        return None
+    if not all(positive(public[key]) for key in POSITIVE if key in public) or not all(
+            public[key] in codes for key, codes in CODE_FIELDS.items() if key in public):
         return None
     expected = {**request, 'operationId': request['operationId'].lower(), 'runtime': runtime}
     if not all(same(public[key], expected[key]) for key in ('operationId', 'runtime', *ECHOED) if key in public and key in expected):

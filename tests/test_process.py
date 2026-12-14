@@ -130,11 +130,13 @@ def test_the_child_environment_is_constructed(windows):
 class Child:
     """A stand-in for the Popen object kill_tree and stop receive."""
 
-    def __init__(self, exits=True):
-        self.pid, self.killed, self.exits = 4242, 0, exits
+    def __init__(self, exits=True, kill_error=None):
+        self.pid, self.killed, self.exits, self.kill_error = 4242, 0, exits, kill_error
 
     def kill(self):
         self.killed += 1
+        if self.kill_error:
+            raise self.kill_error
 
     def wait(self, timeout=None):
         if not self.exits:
@@ -203,3 +205,18 @@ def test_stop_waits_a_bounded_time_and_reports_an_incomplete_teardown(monkeypatc
     failed = runner.stop(Child(exits), reader, 'broker-timeout', False)
     assert (failed.error, failed.cause) == ('broker-timeout', cause)
     assert reader.joined == [runner.GRACE]
+
+
+@pytest.mark.parametrize('windows', [False, True])
+def test_a_fallback_kill_that_raises_reports_an_incomplete_teardown(monkeypatch, windows):
+    """The group kill fails and so does the direct child's: the call still ends as broker-timeout
+    with teardown-incomplete (invoke adds the operationId), never as an unavailable broker."""
+    def killpg(_pid, _sig):
+        raise PermissionError
+    monkeypatch.setattr(os, 'killpg', killpg, raising=False)
+    monkeypatch.setattr(subprocess, 'run', lambda argv, **kwargs: SimpleNamespace(returncode=1))
+    child = Child(kill_error=PermissionError('access denied'))
+    assert kill_tree(child, windows) is False and child.killed == 1
+    reader = Reader(False)
+    failed = runner.stop(Child(kill_error=OSError('gone')), reader, 'broker-timeout', windows)
+    assert (failed.error, failed.cause) == ('broker-timeout', 'teardown-incomplete')

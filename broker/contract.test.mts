@@ -65,3 +65,12 @@ test('refName admits exactly the branch names of the list the plugin schema is t
   assert.equal(refName('x'.repeat(200)), true);
   assert.equal(refName('x'.repeat(201)), false);
 });
+test('receipt-codes.json, which the plugin checks receipts against, holds the broker\'s fixed codes', async () => {
+  const c = await import('./contract.mts');
+  const codes = JSON.parse(fs.readFileSync(new URL('./receipt-codes.json', import.meta.url), 'utf8')) as Record<string, string[]>;
+  assert.deepEqual(codes.errors, c.ERROR_CODES);
+  assert.deepEqual(codes.reasons, c.REFUSAL_REASONS);
+  assert.deepEqual(codes.details, c.DETAILS);
+  assert.deepEqual([...codes.errors, ...codes.reasons, ...codes.details, ...codes.causes], c.CAUSES);
+  assert.deepEqual(codes.results, c.DELETE_RESULTS);
+});
