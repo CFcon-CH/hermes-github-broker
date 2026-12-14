@@ -258,10 +258,14 @@ helper, one grant), of exactly `:refs/heads/{branch}` with
 the remote advertises the branch at the admitted sha, and the update it sends
 names that sha as the ref's old value, which the server's ref update enforces; a
 push that lands after admission, also between git's read and the update, is
-therefore never deleted. The helper answers this push's `get` only while its
-`branch.delete` receipt is known without a result, locked, admitted less than
-120 s earlier and listed in the policy. Readback requires the ref to be absent. A
-verified result names `result`: `deleted` when this operation's push reported the
+therefore never deleted. The lease binds only the branch's sha: the pull
+request, base and rule checks are reads before the push, so a pull request
+opened or reopened on the branch, a pull request based on it, or a ruleset
+added after those reads is not seen. GitHub closes an open pull request whose
+head or base branch is deleted; its commits stay in `refs/pull/<n>/head`. The
+helper answers this push's `get` only while its `branch.delete` receipt is
+known without a result, locked, admitted less than 120 s earlier and listed in
+the policy. Readback requires the ref to be absent. A verified result names `result`: `deleted` when this operation's push reported the
 deletion and the ref then read absent, `absent` when it did not (already gone, a
 refused update, or an answer lost). A failure, and `verify` of a receipt that is
 known but not yet verified, names no `result`. When git or the server refuses the

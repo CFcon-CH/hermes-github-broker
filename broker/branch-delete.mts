@@ -7,9 +7,10 @@ import { owner } from './pulls.mts';
 import type { Handler } from './operations.mts';
 // branch.delete removes the head branch of one closed pull request of this
 // repository, written by a configured bot, when the branch still points at that
-// pull request's saved head. GitHub's REST delete takes no expected SHA, so the
-// branch head is read last and a push landing between that read and the DELETE
-// is not refused (the documented residual window).
+// pull request's saved head. The deletion is the broker's own git push with a
+// lease on the admitted sha, so a push landing after admission is never deleted.
+// The lease binds the sha only: the pull request, base and rule reads stay
+// check-then-act (the documented residual window).
 const refuse = (reason:RefusalReason):never => fail('target-refused', reason);
 const side = (value:unknown) => (value ?? {}) as Record<string, unknown>;
 // A head list of this many pulls is not known to be complete; GitHub's own default page size, far below the 1 MiB answer cap.
