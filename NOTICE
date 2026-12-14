@@ -1,0 +1,11 @@
+hermes-github-broker
+Copyright 2026 CFcon
+
+This product includes software developed by CFcon.
+
+The broker in broker/ derives from the GitHub App broker of Kherep
+(https://github.com/CFcon-CH/kherep, modules/github-broker), Copyright 2026
+CFcon, licensed under the Apache License, Version 2.0. It was adapted for
+Hermes Agent: the configuration root, the temporary directory prefix and the
+push grant variable were renamed, and the Kherep control-plane attribution
+log and pre-push hook coupling were removed.
