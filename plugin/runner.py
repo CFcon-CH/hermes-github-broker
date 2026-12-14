@@ -62,9 +62,11 @@ MAX_SAFE = 2**53 - 1
 # The request's numeric targets; a receipt's numeric fields.
 NUMBERS = ('issueNumber', 'prNumber', 'runId')
 POSITIVE = (*NUMBERS, 'targetId', 'attempt')
-# The broker's fixed codes (shared with its tests): a receipt's reason, cause and result take no other value.
+# The broker's fixed codes (shared with its tests): a receipt's error, reason, cause and result take no
+# other value. The plugin's own errors (broker-timeout, broker-failed, ...) never come from a receipt.
 CODES = json.loads((DEFAULT_BROKER_DIR / 'receipt-codes.json').read_text(encoding='utf-8'))
 CODE_FIELDS = {
+    'error': frozenset(CODES['errors']),
     'reason': frozenset(CODES['reasons']),
     'cause': frozenset(CODES['errors'] + CODES['reasons'] + CODES['details'] + CODES['causes']),
     'result': frozenset(CODES['results']),
@@ -345,7 +347,7 @@ def receipt(stdout: bytes, code: int, request: dict, runtime: str):
     whose `runtime` is this profile's identity, whose repository, operation and targets repeat the
     request's where it names them, which names an error code whenever not ok, every field a
     success of its operation names whenever ok, and whose public fields are plain values: numbers
-    positive safe integers, reason, cause and result one of the broker's fixed codes.
+    positive safe integers, error, reason, cause and result one of the broker's fixed codes.
     """
     try:
         parsed = json.loads(stdout.decode('utf-8'))
@@ -364,8 +366,7 @@ def receipt(stdout: bytes, code: int, request: dict, runtime: str):
     expected = {**request, 'operationId': request['operationId'].lower(), 'runtime': runtime}
     if not all(same(public[key], expected[key]) for key in ('operationId', 'runtime', *ECHOED) if key in public and key in expected):
         return None
-    settled = public.get('status', 'verified') == 'verified' if ok else isinstance(public['error'], str)
-    return public if settled else None
+    return public if not ok or public.get('status', 'verified') == 'verified' else None
 
 
 def handler(tool: str, get_config):
