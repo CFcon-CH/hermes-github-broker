@@ -2,15 +2,18 @@
 
 REPOSITORY = {
     'type': 'string',
-    'pattern': '^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$',
+    # The broker's slug(): neither part starts with a dot.
+    'pattern': '^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$',
     'description': 'Public github.com repository as owner/name. It must be listed in the broker policy.',
 }
 NUMBER = {'type': 'integer', 'minimum': 1}
 SHA = {'type': 'string', 'pattern': '^[0-9a-f]{40}$'}
+# The broker's refName() also refuses HEAD, "..", "//", "/.", a ".lock" component and a trailing "/" or ".".
 BRANCH = {
     'type': 'string',
     'minLength': 1,
-    'maxLength': 255,
+    'maxLength': 200,
+    'pattern': '^[A-Za-z0-9][A-Za-z0-9._/-]*$',
     'description': 'Plain branch name of the same repository (no owner prefix, refs/ prefix or "..").',
 }
 TEXT = {'type': 'string', 'maxLength': 32768, 'description': 'Markdown body, at most 32 KiB.'}
@@ -39,7 +42,8 @@ FIELDS = {
     'failedOnly': {'type': 'boolean', 'description': 'Rerun only the failed jobs.'},
     'operationId': {
         'type': 'string',
-        'pattern': '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
+        # The broker's UUID: RFC 4122 versions 1 to 5 and variant 10xx.
+        'pattern': '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$',
         'description': 'operationId of the earlier write, as its receipt reported it.',
     },
     'checkout': {
