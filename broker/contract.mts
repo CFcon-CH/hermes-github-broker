@@ -35,6 +35,10 @@ export function exact(value: Record<string, unknown>, allowed: string[]): void {
 }
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const SHA = /^[0-9a-f]{40}$/;
+/** A string that is one of `allowed`; never a coerced array or object. */
+export function oneOf(value: unknown, allowed: readonly string[]): value is string { return typeof value === 'string' && allowed.includes(value); }
+/** A string matching `pattern`; never a coerced array or object. */
+export function matches(value: unknown, pattern: RegExp): value is string { return typeof value === 'string' && pattern.test(value); }
 export const nodeId = (v:unknown):v is string => typeof v === 'string' && /^[A-Za-z0-9_+/-]{1,254}={0,2}$/.test(v);
 export function positive(value: unknown): value is number { return Number.isSafeInteger(value) && Number(value) > 0; }
 export function slug(value: unknown): value is string { return typeof value === 'string' && /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$/.test(value); }
@@ -64,12 +68,12 @@ export function parseRequest(text: string): Request {
   exact(x, ['operationId', 'repository', 'operation', ...FIELDS[x.operation]]);
   if ((REQUIRED[x.operation] ?? []).some(k => x[k] === undefined)) fail('invalid-request');
   if (['issueNumber','prNumber','runId'].some(k => x[k] !== undefined && !positive(x[k]))) fail('invalid-request');
-  if (['branch','head','base'].some(k => x[k] !== undefined && !refName(x[k])) || x.sha !== undefined && (typeof x.sha !== 'string' || !SHA.test(x.sha))) fail('invalid-request');
+  if (['branch','head','base'].some(k => x[k] !== undefined && !refName(x[k])) || x.sha !== undefined && !matches(x.sha, SHA)) fail('invalid-request');
   if (['draft','failedOnly'].some(k => x[k] !== undefined && typeof x[k] !== 'boolean')) fail('invalid-request');
   if (x.title !== undefined && (typeof x.title !== 'string' || !x.title.trim() || [...x.title].length > 256)) fail('invalid-request');
   if (x.body !== undefined && (typeof x.body !== 'string' || Buffer.byteLength(x.body) > 32768)) fail('invalid-request');
   if (x.labels !== undefined && !validLabels(x.labels)) fail('invalid-request');
-  if (x.state !== undefined && !['open','closed'].includes(String(x.state)) || x.stateReason !== undefined && !['completed','not_planned','reopened'].includes(String(x.stateReason))) fail('invalid-request');
+  if (x.state !== undefined && !oneOf(x.state, ['open','closed']) || x.stateReason !== undefined && !oneOf(x.stateReason, ['completed','not_planned','reopened'])) fail('invalid-request');
   if (x.operation === 'issue.update' && !['title','body','state','stateReason'].some(k => x[k] !== undefined)) fail('invalid-request');
   if (x.operation === 'pr.update' && !['title','body','state','base'].some(k => x[k] !== undefined)) fail('invalid-request');
   x.operationId = x.operationId.toLowerCase();

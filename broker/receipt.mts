@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { exact, fail, GITHUB_OPERATIONS, ISSUE_OPERATIONS, nodeId, object, positive, payload, refName, SHA } from './contract.mts';
+import { exact, fail, GITHUB_OPERATIONS, ISSUE_OPERATIONS, matches, nodeId, object, oneOf, positive, payload, refName, SHA } from './contract.mts';
 import type { Operation, Request, Runtime } from './contract.mts';
 import { protectedDirectory, readProtectedSync } from './key-access.mts';
 import { checkWindowsAccess } from './windows-access.mts';
@@ -68,19 +68,19 @@ export class ReceiptStore {
       const r=object(JSON.parse(readProtectedSync(this.directory,path.basename(this.file),4096,this.root).toString('utf8')));
       if (r.version===1) {
         exact(r,['version','digest','operation','status','fieldHashes','issueNumber','targetId']);
-        if (!(ISSUE_OPERATIONS as readonly string[]).includes(String(r.operation))) fail('receipt-invalid');
+        if (!oneOf(r.operation,ISSUE_OPERATIONS)) fail('receipt-invalid');
       } else {
         const common = ['version','kind','digest','operation','status','fieldHashes','targetId','branch','sha','prNumber'];
         exact(r,[...common,...(r.operation==='pr.ready' ? ['base','nodeId','runCreatedAt','readyConfirmed'] : ['runId','attempt','admittedAt','mergeSha','result'])]);
-        if (r.version!==2 || !(GITHUB_OPERATIONS as readonly string[]).includes(String(r.operation)) || r.kind!==KIND[String(r.operation)]) fail('receipt-invalid');
-        if (r.branch!==undefined && !refName(r.branch) || [r.sha,r.mergeSha].some(v=>v!==undefined && !SHA.test(String(v))) || [r.prNumber,r.runId,r.attempt,r.admittedAt].some(v=>v!==undefined && !positive(v))
+        if (r.version!==2 || !oneOf(r.operation,GITHUB_OPERATIONS) || r.kind!==KIND[r.operation]) fail('receipt-invalid');
+        if (r.branch!==undefined && !refName(r.branch) || [r.sha,r.mergeSha].some(v=>v!==undefined && !matches(v,SHA)) || [r.prNumber,r.runId,r.attempt,r.admittedAt].some(v=>v!==undefined && !positive(v))
           || r.result!==undefined && (r.kind!=='branch' || r.result!=='deleted' && r.result!=='absent')) fail('receipt-invalid');
         if (r.operation==='pr.ready' && (!readyTargets(r as Receipt) || r.runCreatedAt!==undefined && !utcSecond(r.runCreatedAt)
           || (r.status==='pending' ? r.readyConfirmed!==undefined : r.readyConfirmed!==true))) fail('receipt-invalid');
       }
-      if (!/^[a-f0-9]{64}$/.test(String(r.digest)) || !['pending','known','verified'].includes(String(r.status))) fail('receipt-invalid');
+      if (!matches(r.digest,HEX64) || !oneOf(r.status,['pending','known','verified'])) fail('receipt-invalid');
       const fields=object(r.fieldHashes);exact(fields,['title','body','labels','state','state_reason','base','head','draft']);
-      if (Object.values(fields).some(v=>typeof v !== 'string' || !/^[a-f0-9]{64}$/.test(v)) || r.issueNumber !== undefined && !positive(r.issueNumber) || r.targetId !== undefined && !positive(r.targetId)) fail('receipt-invalid');
+      if (Object.values(fields).some(v=>!matches(v,HEX64)) || r.issueNumber !== undefined && !positive(r.issueNumber) || r.targetId !== undefined && !positive(r.targetId)) fail('receipt-invalid');
       if (r.status !== 'pending' && !known(r as Receipt)) fail('receipt-invalid');
       return r as Receipt;
     } catch { return fail('receipt-invalid'); }
@@ -118,7 +118,7 @@ function known(r:Receipt):boolean {
 export type ReadyTarget = {prNumber:number; targetId:number; nodeId:string; branch:string; base:string; sha:string};
 export function readyTargets(r:Receipt):r is Receipt & ReadyTarget {
   return positive(r.prNumber) && positive(r.targetId) && refName(r.branch) && refName(r.base)
-    && typeof r.sha==='string' && SHA.test(r.sha) && nodeId(r.nodeId);
+    && matches(r.sha,SHA) && nodeId(r.nodeId);
 }
 // GitHub returns labels as objects, in its own order; the receipt keeps the sorted names.
 // The order feeds a stored hash, so it must not depend on the host's locale.

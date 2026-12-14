@@ -47,3 +47,13 @@ test('branch.delete takes exactly a required branch, lowercase 40-hex sha and po
     assert.throws(() => parseRequest(JSON.stringify({ ...input, ...bad })), /invalid-request/, JSON.stringify(bad));
   }
 });
+test('enum and sha fields take strings only, never a one-element array', async () => {
+  const { parseRequest } = await import('./contract.mts');
+  const update = { operationId: id, repository: 'example/project', operation: 'issue.update', issueNumber: 7 };
+  assert.equal(parseRequest(JSON.stringify({ ...update, state: 'closed', stateReason: 'completed' })).state, 'closed');
+  for (const bad of [{ state: ['closed'] }, { stateReason: ['completed'] }, { state: { toString: 'closed' } }]) {
+    assert.throws(() => parseRequest(JSON.stringify({ ...update, ...bad })), /invalid-request/, JSON.stringify(bad));
+  }
+  const merge = { operationId: id, repository: 'example/project', operation: 'pr.merge', prNumber: 7, sha: ['a'.repeat(40)] };
+  assert.throws(() => parseRequest(JSON.stringify(merge)), /invalid-request/);
+});
