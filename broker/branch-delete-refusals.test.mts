@@ -5,10 +5,10 @@ import { branchDeleteHandler } from './branch-delete.mts';
 import { ABSENT } from './transport.mts';
 import { BOTS, stubWindowsAcl } from './flow.fixture.mts';
 import { isolateProcess } from './git-push.fixture.mts';
-import { BRANCH, HEAD, repository, setup } from './branch-delete.fixture.mts';
+import { BRANCH, HEAD, refusalSetup, repository, setup } from './branch-delete.fixture.mts';
 stubWindowsAcl();
 isolateProcess();
-type S = Awaited<ReturnType<typeof setup>>;
+type S = ReturnType<typeof refusalSetup>;
 const OTHER = 'd'.repeat(40);
 const pull = (n:number, extra:Record<string,unknown>={}) => ({id:8000+n,number:n,state:'closed',user:{id:BOTS[0].id,login:BOTS[0].login,type:'Bot'},
   base:{ref:'main',repo:{full_name:repository}},head:{ref:BRANCH,sha:HEAD,repo:{full_name:repository}},...extra});
@@ -37,10 +37,10 @@ const cases:[string,string,(s:S)=>Record<string,unknown>|void][] = [
   ['head-moved','a branch head that moved after the pull closed',s=>{ s.heads.set(BRANCH,OTHER); }],
 ];
 for (const [reason,name,arrange] of cases) test(`refuses ${name} with ${reason}, no push and no receipt`,async t=>{
-  const s=await setup(t), extra=arrange(s) ?? {};
+  const s=refusalSetup(t), extra=arrange(s) ?? {};
   const result=await s.remove(randomUUID(),extra);
   assert.equal(result.ok,false);assert.equal(result.error,'target-refused',JSON.stringify(result));assert.equal(result.reason,reason);
-  assert.equal(result.result,undefined);assert.equal(s.pushes(),0);assert.equal(s.remote(),HEAD);assert.deepEqual(s.receipts(),[]);
+  assert.equal(result.result,undefined);assert.equal(s.pushes.length,0);assert.deepEqual(s.receipts(),[]);
 });
 test('a pull of another configured bot is accepted when the policy allows that author',async t=>{
   const s=await setup(t,'codex',p=>{p.runtimes.codex.allowedAuthorBotIds=[BOTS[1].id,BOTS[0].id];},{user:{id:BOTS[0].id,login:BOTS[0].login,type:'Bot'}});
@@ -50,12 +50,15 @@ test('a merged closed pull is accepted',async t=>{
   const s=await setup(t,'claude',()=>{},{merged:true});
   assert.equal((await s.remove()).result,'deleted');
 });
-test('a refusal is reported with the fixed reason and nothing else new',async t=>{
-  const s=await setup(t), operationId=randomUUID();s.api.control.rules=[{type:'deletion'}];
+test('a refusal is reported with the fixed reason and nothing else new; the same operation may then delete',async t=>{
+  const s=refusalSetup(t), operationId=randomUUID();s.api.control.rules=[{type:'deletion'}];
   const result=await s.remove(operationId);
   assert.deepEqual(result,{ok:false,error:'target-refused',reason:'branch-rules',operationId,runtime:'claude',repository,operation:'branch.delete'});
-  s.api.control.rules=[];
+  assert.equal(s.pushes.length,0);
+  // Admitted now: the git child gets exactly the leased deletion, which the fake API then reports.
+  s.api.control.rules=[];s.allowPush(async()=>{s.heads.set(BRANCH,undefined);return {ok:true,out:''};});
   assert.equal((await s.remove(operationId)).result,'deleted');
+  assert.deepEqual(s.pushes.map(args=>args.slice(-3)),[[`--force-with-lease=refs/heads/${BRANCH}:${HEAD}`,'https://push.invalid/example/project.git',`:refs/heads/${BRANCH}`]]);
 });
 // Direct handler calls: a malformed answer gets a fixed reason, never a guess.
 const GOOD:Record<string,unknown> = {
