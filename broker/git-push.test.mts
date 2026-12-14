@@ -19,7 +19,7 @@ test('helper command single-quotes forward-slash paths and refuses a quote',()=>
   const id=randomUUID();
   assert.equal(helperCommand('/usr/bin/node','/opt/k tools/github-claude-credential.mts',id),`!'/usr/bin/node' '/opt/k tools/github-claude-credential.mts' ${id}`);
   assert.throws(()=>helperCommand("/o'neil/node",'/x.mts',id),{message:'target-refused'});
-  const args=pushArgs('!helper','https://github.com/example/project.git','a'.repeat(40),'feat/x');
+  const args=pushArgs('!helper','https://github.com/example/project.git',`${'a'.repeat(40)}:refs/heads/feat/x`);
   assert.deepEqual(args.slice(0,4),['-c','credential.helper=','-c','credential.helper=!helper']);
   for (const setting of ['credential.useHttpPath=true','http.extraHeader=','core.askPass=','protocol.ssh.allow=never','protocol.git.allow=never','protocol.file.allow=never']) assert.ok(args.includes(setting),setting);
   assert.deepEqual(args.slice(-4),['push','--porcelain','https://github.com/example/project.git',`${'a'.repeat(40)}:refs/heads/feat/x`]);
@@ -83,7 +83,7 @@ if(process.argv[3]==='get') process.stdout.write('username=x-access-token\\npass
   const server=await gitServer(r.projects,TOKEN);t.after(()=>server.close());
   // A URL-scoped helper is more specific than the plain reset; it must not answer either.
   g(r.work,'config',`credential.${new URL(server.url('example/project')).origin}.helper`,helperCommand(process.execPath,path.join(r.base,'personal.mjs'),id));
-  const args=pushArgs(helperCommand(process.execPath,fake,id),server.url('example/project'),sha,'feat/x');
+  const args=pushArgs(helperCommand(process.execPath,fake,id),server.url('example/project'),`${sha}:refs/heads/feat/x`);
   assert.equal(args.join(' ').includes(TOKEN),false);
   // Asynchronous: the loopback server runs in this process.
   // System and global configuration stay out, so even a regression cannot reach a real credential manager.

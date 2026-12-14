@@ -31,6 +31,27 @@ for (const [runtime,run] of [['claude',claude],['codex',codex]] as const) test(`
   assert.equal(api.calls.length<=10,true);
   for (const action of ['store','erase']) assert.equal(await run([p.id,action],`${input}username=x-access-token\npassword=${TOKEN}\n`,{root:p.root,fetch:api.fetch}),'');
 });
+test('helper answers the get of a branch.delete known right before its leased push, once',async t=>{
+  const deletion={operation:'branch.delete' as const,kind:'branch' as const,status:'known' as const,prNumber:80};
+  const p=pending(t,'claude',deletion),api=fakeGithub('claude'),deps={root:p.root,fetch:api.fetch,now:()=>p.now+1000,env:p.env};
+  assert.equal(await claude([p.id,'get'],input,deps),`username=x-access-token\npassword=${TOKEN}\n`);
+  await assert.rejects(claude([p.id,'get'],input,deps),{message:'auth-refused'},'a second get');
+  // Pending (before its target is saved) or settled with a result: no push is in flight.
+  for (const receipt of [{...deletion,status:'pending' as const},{...deletion,result:'deleted' as const},{...deletion,status:'verified' as const,result:'absent' as const}]) {
+    const q=pending(t,'claude',receipt);
+    await assert.rejects(claude([q.id,'get'],input,{root:q.root,fetch:api.fetch,now:()=>q.now,env:q.env}),{message:'auth-refused'},JSON.stringify(receipt));
+  }
+});
+test('helper refuses a push in flight whose operation the policy no longer lists',async t=>{
+  const api=fakeGithub('claude');
+  for (const [receipt,listed] of [[{},'branch.delete'],[{operation:'branch.delete' as const,kind:'branch' as const,status:'known' as const,prNumber:80},'branch.push']] as const) {
+    const p=pending(t,'claude',receipt), file=path.join(p.root,'policy.json'), policy=JSON.parse(fs.readFileSync(file,'utf8'));
+    policy.runtimes.claude.operations=[listed];fs.writeFileSync(file,JSON.stringify(policy),{mode:0o600});
+    await assert.rejects(claude([p.id,'get'],input,{root:p.root,fetch:api.fetch,now:()=>p.now,env:p.env}),{message:'auth-refused'},listed);
+    assert.equal(fs.existsSync(`${p.store.file}.grant`),true,'a refused get never burns the grant');
+  }
+  assert.equal(api.calls.length,0);
+});
 test('helper answers one get per push: the first valid get consumes the grant',async t=>{
   const p=pending(t,'claude'),api=fakeGithub('claude'),deps={root:p.root,fetch:api.fetch,now:()=>p.now+1000,env:p.env},grant=`${p.store.file}.grant`;
   // A refused get never burns the grant.

@@ -36,13 +36,10 @@ test('transport fixes origin, version, redirect and bounds with fixed errors',as
   for (const body of ['{','x'.repeat(1048577)]) await assert.rejects(transport(async()=>new Response(body))('GET','/app','synthetic'),{message:'transport-failed'});
   await assert.rejects(transport(async()=>{throw new Error('private-canary');})('GET','/app','synthetic'),{message:'transport-failed'});
 });
-test('transport sends DELETE to one branch ref only and refuses every other DELETE before fetch',async()=> {
-  let count=0;const http=(status=204)=>transport(async()=>{count++;return new Response(null,{status});});
-  assert.deepEqual(await http()('DELETE','/repos/example/project/git/refs/heads/feat/old','synthetic'),{});assert.equal(count,1);
-  for (const endpoint of ['/repos/example/project/git/refs/tags/x','/repos/example/project/releases/1','/repos/example/project/pulls/1','/repos/example/project/git/ref/heads/x',
-    '/repos/example/project/git/refs/heads/a..b','/repos/example/project/git/refs/heads/x?force=1','/repos/example/git/refs/heads/x']) await assert.rejects(http()('DELETE',endpoint,'synthetic'),{message:'transport-failed'},endpoint);
-  assert.equal(count,1);
-  await assert.rejects(http(404)('DELETE','/repos/example/project/git/refs/heads/x','synthetic',undefined,true),{message:'transport-failed'});
+test('transport sends no DELETE and no other unlisted method, refused before fetch',async()=> {
+  let count=0;const http=transport(async()=>{count++;return new Response(null,{status:204});}) as (method:string, endpoint:string, token:string)=>Promise<unknown>;
+  for (const method of ['DELETE','HEAD','OPTIONS','get']) await assert.rejects(http(method,'/repos/example/project/git/refs/heads/feat/old','synthetic'),{message:'transport-failed'},method);
+  assert.equal(count,0);
 });
 test('transport reads a list only in explicit list mode, and a query only there',async()=> {
   let count=0;const http=(body:string|null,status=200)=>transport(async()=>{count++;return new Response(body,{status});});

@@ -36,10 +36,12 @@ operation's handler for preflight, mutation, known IDs, readback and public IDs.
 `branch-delete.mts` reads the pull requests with the branch as head, those with it
 as base, the active rules, the saved `refs/pull/<n>/head` and, last, the branch;
 each refusal is `target-refused` with a fixed reason from `RefusalReason` in
-`contract.mts`. It marks the receipt known before its one `DELETE` of the branch
-ref and reads back the ref as absent. Its handler declares `requests: 12`
-against the default limit of ten. `transport.mts` admits `DELETE` only for
-a `git/refs/heads/` path. It returns a JSON array as `items` in explicit
+`contract.mts`. It marks the receipt known before its one deletion, a git push of
+`:refs/heads/<branch>` with a lease on the admitted sha through the same
+`brokerPush` in `git-push.mts` that `branch.push` uses, so the server deletes the
+branch only while it is still at that sha; it reads back the ref as absent. Its
+handler declares `requests: 11` against the default limit of ten. `transport.mts`
+sends no `DELETE`. It returns a JSON array as `items` in explicit
 list mode, and admits a separate fixed Actions list route for Ready.
 Every transport failure stays `transport-failed`; the thrown `BrokerError`
 also carries a fixed `detail` (HTTP status class, network, timeout, redirect,

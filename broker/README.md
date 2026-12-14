@@ -137,8 +137,9 @@ do not run for it. The discovery call in the checkout keeps the filtered environ
 tracing, `GIT_CONFIG*`, askpass, alternative repository variables and
 `GH_TOKEN`/`GITHUB_TOKEN` dropped, fixed `PATH`, `GIT_NO_REPLACE_OBJECTS=1`). The credential helper answers only `get` for
 `https://github.com/<allowlisted slug>.git`, and only while a pending, locked
-`branch.push` receipt for that runtime and operation, admitted less than 120 s
-earlier, exists, and once: the broker creates one grant file beside the receipt
+`branch.push` receipt (or the known `branch.delete` receipt of a deletion in flight)
+for that runtime and operation, admitted less than 120 s earlier and listed in the
+policy, exists, and once: the broker creates one grant file beside the receipt
 (`O_EXCL`, mode 0600) while it holds the lock, right before the push, and removes
 it after. The grant holds only the SHA-256 of a fresh 32-byte nonce, which the
 broker passes as `HERMES_BROKER_PUSH_GRANT` in its git child's environment alone, never
@@ -248,20 +249,27 @@ whose noreply address `allowedAuthorBotIds` admits for this runtime
 answer to a list read fails as `transport-failed`; any other malformed provider
 answer refuses with `unexpected-answer`. A branch already absent at the
 last read is not deleted again, after all the checks before it passed. Otherwise
-the receipt is known before the one
-`DELETE /repos/{owner}/{repo}/git/refs/heads/{branch}`, so a lost answer is
-settled by `verify` or a retry, never by a second DELETE. Readback requires the
-ref to be absent. A verified result names `result`: `deleted` when this
-operation's DELETE was answered and the ref then read absent, `absent` when no
-answered DELETE of this operation exists (already gone, or an answer lost). A
-failure, and `verify` of a receipt that is known but not yet verified, names no
-`result`. A DELETE GitHub refuses ends as `outcome-unknown`, then
-`verification-failed`, and a new attempt needs a new operationId.
-The REST delete takes no expected SHA, so the head check and the DELETE are a
-check-then-act: a push that lands between the branch read and the DELETE is
-deleted with the branch and is kept only by the pusher. A pull request opened on
-the branch inside that window is closed by GitHub, its commits kept in
-`refs/pull/<n>/head`. The branch read uses `/branches/{branch}` and readback
+the receipt is known before the one deletion, so a lost answer is settled by
+`verify` or a retry, never by a second deletion. The deletion is no REST call: it
+is the broker's own git push, the same path as `branch.push` (clean private
+repository without objects, constructed environment, only the broker's credential
+helper, one grant), of exactly `:refs/heads/{branch}` with
+`--force-with-lease=refs/heads/{branch}:{sha}`. Git sends the deletion only when
+the remote advertises the branch at the admitted sha, and the update it sends
+names that sha as the ref's old value, which the server's ref update enforces; a
+push that lands after admission, also between git's read and the update, is
+therefore never deleted. The helper answers this push's `get` only while its
+`branch.delete` receipt is known without a result, locked, admitted less than
+120 s earlier and listed in the policy. Readback requires the ref to be absent. A
+verified result names `result`: `deleted` when this operation's push reported the
+deletion and the ref then read absent, `absent` when it did not (already gone, a
+refused update, or an answer lost). A failure, and `verify` of a receipt that is
+known but not yet verified, names no `result`. When git or the server refuses the
+update (a moved branch among them), readback decides: the branch still there is
+`verification-failed`, at once and on every `verify` or retry. A push that ends
+without such an answer (no credential, network) is `outcome-unknown`, then
+`verification-failed` while the branch exists; a new attempt needs a new
+operationId. The branch read uses `/branches/{branch}` and readback
 `/git/ref/heads/{branch}`; if the two disagree the result is
 `verification-failed`, never a false success.
 
@@ -303,8 +311,8 @@ allowance and five-minute future expiration. App slug/client/installation checks
 each mutation. Authentication includes an explicit one-repository token exchange with the operation's permission set; the token exists only in
 process memory. Optional provider scope fields are validated when present.
 Transport fixes `https://api.github.com`, API version `2026-03-10`, ten requests
-(twelve for `branch.delete` and thirteen for `pr.ready`), 15 seconds per request, 1 MiB response, and refuses
-redirects. It sends `DELETE` only to a `git/refs/heads/` branch ref, and reads a
+(eleven for `branch.delete` and thirteen for `pr.ready`), 15 seconds per request, 1 MiB response, and refuses
+redirects. It sends no `DELETE` and reads a
 JSON array, with a bounded query string, only in an explicit list mode.
 Ready uses one fixed Actions list endpoint with up to three pages of 25 runs
 and two fixed documents on `POST /graphql`. The broker runs the same check

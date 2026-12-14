@@ -2,7 +2,7 @@ import { fail, pickIds, positive, refName } from './contract.mts';
 import type { RefusalReason } from './contract.mts';
 import { noreply } from './config.mts';
 import { ABSENT } from './transport.mts';
-import { remoteSha } from './git-push.mts';
+import { brokerPush, remoteSha } from './git-push.mts';
 import { owner } from './pulls.mts';
 import type { Handler } from './operations.mts';
 // branch.delete removes the head branch of one closed pull request of this
@@ -17,7 +17,7 @@ const PAGE = 30;
 export const branchDeleteHandler: Handler = {
   kind:'branch',
   fields:() => ({}),
-  requests:12,
+  requests:11,
   async preflight(c) {
     const {branch, sha, prNumber} = c.request as {branch:string; sha:string; prNumber:number};
     const slug = c.repo.slug, repo = `/repos/${slug}`, main = c.target.default_branch;
@@ -47,8 +47,8 @@ export const branchDeleteHandler: Handler = {
     // GitHub keeps refs/pull/<n>/head after the branch is gone: the commit stays reachable.
     const saved = await c.http('GET', `${repo}/git/ref/pull/${prNumber}/head`, c.token, undefined, true);
     if (saved === ABSENT || saved.ref !== `refs/pull/${prNumber}/head` || side(saved.object).type !== 'commit' || side(saved.object).sha !== sha) refuse('pull-ref-mismatch');
-    // Last read before the DELETE, so the unguarded window stays one request.
-    const admitted = {branch, sha, prNumber, targetId:pr.id as number};
+    // Read last; the lease of the push binds the deletion to this sha. admittedAt opens the credential helper's window.
+    const admitted = {branch, sha, prNumber, targetId:pr.id as number, admittedAt:c.now};
     const current = await c.http('GET', `${repo}/branches/${branch}`, c.token, undefined, true);
     if (current === ABSENT) return {...admitted, result:'absent'};
     if (current.name !== branch || typeof side(current.commit).sha !== 'string') refuse('unexpected-answer');
@@ -58,10 +58,14 @@ export const branchDeleteHandler: Handler = {
   },
   async mutate(c, receipt, save) {
     if (receipt.result === 'absent') return {};
-    // Known before the DELETE: a lost answer is settled by verify or a retry, never by a second DELETE.
+    // Known before the push: a lost answer is settled by verify or a retry, never by a second push.
     save({});
-    await c.http('DELETE', `/repos/${c.repo.slug}/git/refs/heads/${receipt.branch}`, c.token);
-    return {result:'deleted'};
+    const ref = `refs/heads/${receipt.branch}`, pushed = await brokerPush(c, false, `:${ref}`, `${ref}:${receipt.sha}`);
+    if (pushed.ok) return {result:'deleted'};
+    // A `!` status line is git's or the server's definite refusal of this one ref (a stale lease
+    // among them): nothing was deleted, and readback reports the branch it finds.
+    if (/^!\t/m.test(pushed.out)) return {};
+    return fail('outcome-unknown');
   },
   known:receipt => typeof receipt.branch === 'string' && typeof receipt.sha === 'string' && positive(receipt.prNumber),
   async readback(c, receipt) {
