@@ -10,7 +10,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "c8 node --test \"broker/*.test.mts\""
+    "test": "c8 node --test \"broker/*.test.mts\"",
+    "test:node": "node --test \"broker/*.test.mts\""
   },
   "devDependencies": {
     "@types/node": "24.13.3",
