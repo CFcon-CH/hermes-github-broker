@@ -82,15 +82,15 @@ export const MERGED = 'b'.repeat(40);
  * did under a contents-only installation token.
  * Branch deletion: the pull list filters on the head branch name only (so a fork's
  * pull can reach the handler), `rules` and `protectedBranch` answer the rules and
- * branch reads, `pullRefs` overrides refs/pull/<n>/head (null: 404), and
- * `deleteAnswer` works like `mergeAnswer`; deleted branches read as absent.
+ * branch reads, and `pullRefs` overrides refs/pull/<n>/head (null: 404). The
+ * deletion itself is a git push, outside this API.
  */
 export function fakeGithub(selected:'claude'|'codex', refs:(branch:string)=>string|undefined=()=>undefined) {
   const bot=BOTS[selected==='claude'?0:1], appId=selected==='claude'?11:12, installationId=selected==='claude'?44:45;
   const calls:Call[]=[], all={actions:'write',checks:'read',contents:'write',issues:'write',metadata:'read',pull_requests:'write',workflows:'write'};
   const control={extraScope:false,wrongAuthor:false,dropLabels:false,runStatus:'completed',attemptAfter:2,conclusion:'cancelled',actorId:bot.id,
     mergeAnswer:'ok' as 'ok'|'lost'|'noop'|number,mergedBy:undefined as unknown,omitMergeCommitSha:false,
-    rules:[] as unknown[],protectedBranch:false as unknown,pullRefs:new Map<number,string|null>(),deleteAnswer:'ok' as 'ok'|'lost'|'noop'|number,deleted:new Set<string>()};
+    rules:[] as unknown[],protectedBranch:false as unknown,pullRefs:new Map<number,string|null>()};
   const user={id:bot.id,login:bot.login,type:'Bot'};
   const pulls=new Map<number,any>(), comments=new Map<number,any>();
   const run={id:9001,run_attempt:1,status:'completed',conclusion:'failure',repository:{id:55,full_name:'example/project'},triggering_actor:{id:1,login:'someone',type:'User'}};
@@ -110,8 +110,7 @@ export function fakeGithub(selected:'claude'|'codex', refs:(branch:string)=>stri
     const repo='/repos/example/project';
     if (endpoint===repo) return json({id:55,full_name:'example/project',private:false,default_branch:'main'});
     const ref=/^\/repos\/example\/project\/git\/ref\/heads\/(.+)$/.exec(endpoint);
-    const head=(branch:string)=>control.deleted.has(branch)?undefined:refs(branch);
-    if (ref) { const sha=head(ref[1]); return sha?json({ref:`refs/heads/${ref[1]}`,object:{type:'commit',sha}}):json({message:'Not Found'},404); }
+    if (ref) { const sha=refs(ref[1]); return sha?json({ref:`refs/heads/${ref[1]}`,object:{type:'commit',sha}}):json({message:'Not Found'},404); }
     if (endpoint===`${repo}/pulls` && method==='GET') {
       const q=u.searchParams, state=q.get('state'), branch=q.get('head')?.split(':')[1], base=q.get('base');
       return json([...pulls.values()].filter(p=>(state==='all'||p.state===state)&&(!branch||p.head?.ref===branch)&&(!base||p.base?.ref===base)).slice(0,Number(q.get('per_page')??30)));
@@ -120,15 +119,7 @@ export function fakeGithub(selected:'claude'|'codex', refs:(branch:string)=>stri
     if (pullRef) { const n=Number(pullRef[1]), sha=control.pullRefs.has(n)?control.pullRefs.get(n):pulls.get(n)?.head?.sha; return sha?json({ref:`refs/pull/${n}/head`,object:{type:'commit',sha}}):json({message:'Not Found'},404); }
     if (endpoint.startsWith(`${repo}/rules/branches/`)) return json(control.rules);
     const branch=/^\/repos\/example\/project\/branches\/(.+)$/.exec(endpoint);
-    if (branch) { const sha=head(branch[1]); return sha?json({name:branch[1],protected:control.protectedBranch,commit:{sha}}):json({message:'Not Found'},404); }
-    const removal=/^\/repos\/example\/project\/git\/refs\/heads\/(.+)$/.exec(endpoint);
-    if (removal && method==='DELETE') {
-      const answer=control.deleteAnswer;
-      if (typeof answer==='number') return json({message:'synthetic refusal'},answer);
-      if (answer!=='noop') control.deleted.add(removal[1]);
-      if (answer==='lost') throw new Error('synthetic lost answer');
-      return new Response(null,{status:204});
-    }
+    if (branch) { const sha=refs(branch[1]); return sha?json({name:branch[1],protected:control.protectedBranch,commit:{sha}}):json({message:'Not Found'},404); }
     if (endpoint===`${repo}/pulls` && method==='POST') {
       const pr={id:7100+pulls.size,number:70+pulls.size,title:body.title,body:body.body??null,state:'open',draft:body.draft??false,labels:[],base:{ref:body.base,repo:{full_name:'example/project'}},head:{ref:body.head,repo:{full_name:'example/project'}},user:control.wrongAuthor?{id:999,login:'someone',type:'User'}:user};
       pulls.set(pr.number,pr);return json(pr,201);

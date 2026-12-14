@@ -134,7 +134,7 @@ test('Git commands have explicit process isolation and a single branch refspec',
   const helper = helperCommand(path.join(dir, 'node'), path.join(dir, 'credential.mts'), 'synthetic-id');
   assert.equal(helper, "!'/synthetic/repo with spaces/node' '/synthetic/repo with spaces/credential.mts' synthetic-id");
   assert.throws(() => helperCommand("invalid'quote", 'credential.mts', 'synthetic-id'), { code: 'target-refused' });
-  const args = pushArgs(helper, 'https://service.invalid/repo.git', 'a'.repeat(40), 'topic/synthetic');
+  const args = pushArgs(helper, 'https://service.invalid/repo.git', `${'a'.repeat(40)}:refs/heads/topic/synthetic`);
   assert.deepEqual(args.slice(-4), ['push', '--porcelain', 'https://service.invalid/repo.git', `${'a'.repeat(40)}:refs/heads/topic/synthetic`]);
   assert.ok(args.indexOf('credential.helper=') < args.indexOf(`credential.helper=${helper}`));
   for (const protocol of ['ssh', 'git', 'file']) assert.ok(args.includes(`protocol.${protocol}.allow=never`));

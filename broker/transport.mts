@@ -3,12 +3,12 @@ import type { Detail, TransportDetail } from './contract.mts';
 /** The one answer of a GET that was asked to treat 404 as absent. Compare by identity. */
 export const ABSENT: Record<string, unknown> = Object.freeze({});
 /** `list` reads a top-level JSON array as `{items}` (GET only, and only there with a query); any other answer must be an object. */
-export type Http = (method:'GET'|'POST'|'PATCH'|'PUT'|'DELETE', endpoint:string, token:string, body?:Record<string, unknown>, absent?:boolean, list?:boolean) => Promise<Record<string, unknown>>;
+export type Http = (method:typeof METHODS[number], endpoint:string, token:string, body?:Record<string, unknown>, absent?:boolean, list?:boolean) => Promise<Record<string, unknown>>;
 // Created/accepted/no-content answers may carry no body (workflow run rerun and cancel).
 const EMPTY_OK = [201, 202, 204];
 const PATH = /^\/(?:[A-Za-z0-9_./-]|%5B|%5D)+$/, QUERY = /^\/(?:[A-Za-z0-9_./-]|%5B|%5D)+\?[A-Za-z0-9_.=&:/-]+$/;
-// The only DELETE: one branch ref (branch.delete).
-const BRANCH_REF = /^\/repos\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/git\/refs\/heads\/[A-Za-z0-9._/-]+$/;
+// No DELETE: branch.delete deletes through the broker's leased git push, never through the REST API.
+const METHODS = ['GET','POST','PATCH','PUT'] as const;
 const REPO_PATH = '/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+';
 export const READY_RUN_PAGE = 25, READY_RUN_PAGES = 3, READY_TIMELINE_PAGE = 25;
 const UTC_SECOND = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
@@ -71,8 +71,8 @@ export function transport(fetcher: typeof fetch = fetch, limit = 10): Http {
     const readyRuns = READY_RUNS.test(endpoint);
     const shaped = /^\/+graphql(?:[/?]|$)/i.test(endpoint) ? endpoint === '/graphql' && method === 'POST' && !absent && !list && readyGraphql(body)
       : readyRuns ? method === 'GET' && !body && !absent && !list
-      : list ? method === 'GET' && (PATH.test(endpoint) || QUERY.test(endpoint)) : PATH.test(endpoint) && (method !== 'DELETE' || BRANCH_REF.test(endpoint));
-    if (++count > limit || !shaped || endpoint.includes('..')) fail('transport-failed');
+      : list ? method === 'GET' && (PATH.test(endpoint) || QUERY.test(endpoint)) : PATH.test(endpoint);
+    if (++count > limit || !shaped || !(METHODS as readonly string[]).includes(method) || endpoint.includes('..')) fail('transport-failed');
     const controller = new AbortController();
     let timedOut = false, failure: unknown;
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 15000);

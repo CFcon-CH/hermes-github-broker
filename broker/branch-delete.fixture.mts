@@ -1,24 +1,45 @@
-// Test fixture only: a synthetic broker root and fake API with one closed, bot-authored
-// pull request 80 whose head `feat/old` is still at HEAD. Nothing reaches the network.
+// Test fixture only: a synthetic broker root, a fake API with one closed, bot-authored
+// pull request 80, and a loopback git remote whose `feat/old` is at HEAD. The API reads
+// that remote's branches unless a test overrides one in `heads`. Nothing reaches the network.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { BOTS, brokerRoot, fakeGithub } from './flow.fixture.mts';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { BOTS, TOKEN, brokerRoot, fakeGithub } from './flow.fixture.mts';
+import { gitServer } from './git-http.fixture.mts';
+import { answering } from './git-push.fixture.mts';
 import { run as claude } from './github-claude.mts';
 import { run as codex } from './github-codex.mts';
-type T = {after:(fn:()=>void)=>void};
-export const repository = 'example/project', HEAD = 'a'.repeat(40), MAIN = 'c'.repeat(40), BRANCH = 'feat/old';
-export const REF = `/repos/${repository}/git/refs/heads/${BRANCH}`;
-export function setup(t:T, runtime:'claude'|'codex'='claude', edit:(p:Record<string,any>)=>void=()=>{}, pr:Record<string,unknown>={}) {
-  const heads = new Map<string,string>([[BRANCH,HEAD],['main',MAIN]]);
-  const root=brokerRoot(t,runtime,edit), api=fakeGithub(runtime,b=>heads.get(b)), run=runtime==='claude'?claude:codex, bot=BOTS[runtime==='claude'?0:1];
+type T = {after:(fn:()=>void|Promise<void>)=>void};
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+/** A fixed commit object on the empty tree: its sha is known before any repository exists. */
+const commit = (message:string) => `tree ${EMPTY_TREE}\nauthor synthetic <synthetic@example.com> 0 +0000\ncommitter synthetic <synthetic@example.com> 0 +0000\n\n${message}\n`;
+const sha1 = (body:string) => createHash('sha1').update(`commit ${Buffer.byteLength(body)}\0${body}`).digest('hex');
+export const repository = 'example/project', HEAD = sha1(commit('head')), NEWER = sha1(commit('newer')), MAIN = 'c'.repeat(40), BRANCH = 'feat/old';
+export async function setup(t:T, runtime:'claude'|'codex'='claude', edit:(p:Record<string,any>)=>void=()=>{}, pr:Record<string,unknown>={}) {
+  const base=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'github-broker-delete-')));t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+  const projects=path.join(base,'remote'), bare=path.join(projects,'example','project.git');
+  const git=(...args:string[])=>execFileSync('git',['--git-dir',bare,...args],{encoding:'utf8',windowsHide:true,input:''}).trim();
+  fs.mkdirSync(bare,{recursive:true});git('init','-q','--bare','-b','main');
+  for (const message of ['head','newer']) execFileSync('git',['--git-dir',bare,'hash-object','-t','commit','-w','--no-filters','--stdin'],{input:commit(message),windowsHide:true});
+  /** Moves the remote branch (undefined deletes it), as a concurrent push or deletion would. */
+  const move=(sha:string|undefined)=>{ if (sha) git('update-ref',`refs/heads/${BRANCH}`,sha); else git('update-ref','-d',`refs/heads/${BRANCH}`); };
+  const remote=(branch:string)=>{ try { return git('rev-parse','--verify','-q',`refs/heads/${branch}`); } catch { return undefined; } };
+  move(HEAD);
+  const hooks:{beforeUpdate?:()=>void}={}, server=await gitServer(projects,TOKEN,hooks);t.after(()=>server.close());
+  const helper=path.join(base,'helper.mjs');fs.writeFileSync(helper,answering());
+  // A test override wins; otherwise the API reads the loopback remote, main at MAIN.
+  const heads=new Map<string,string|undefined>([['main',MAIN]]);
+  const root=brokerRoot(t,runtime,edit), api=fakeGithub(runtime,b=>heads.has(b)?heads.get(b):remote(b)), run=runtime==='claude'?claude:codex, bot=BOTS[runtime==='claude'?0:1];
   api.pulls.set(80,{id:8000,number:80,state:'closed',merged:false,user:{id:bot.id,login:bot.login,type:'Bot'},
     base:{ref:'main',repo:{full_name:repository}},head:{ref:BRANCH,sha:HEAD,repo:{full_name:repository}},...pr});
-  const deps={root,fetch:api.fetch};
-  const send=(request:Record<string,unknown>)=>run(JSON.stringify({repository,...request}),deps);
-  const remove=(operationId=randomUUID(),extra:Record<string,unknown>={})=>send({operationId,operation:'branch.delete',branch:BRANCH,sha:HEAD,prNumber:80,...extra});
+  const deps={root,fetch:api.fetch,push:{url:server.url(repository),helperScript:helper}};
+  const send=(request:Record<string,unknown>, fetch=api.fetch)=>run(JSON.stringify({repository,...request}),{...deps,fetch});
+  const remove=(operationId=randomUUID(),extra:Record<string,unknown>={},fetch=api.fetch)=>send({operationId,operation:'branch.delete',branch:BRANCH,sha:HEAD,prNumber:80,...extra},fetch);
   const verify=(operationId:string)=>send({operationId,operation:'verify'});
-  const deletes=()=>api.calls.filter(c=>c.method==='DELETE');
+  /** Ref updates that reached the remote with the helper's credential. */
+  const pushes=()=>server.updates;
   const receipts=()=>fs.readdirSync(path.join(root,'receipts')).filter(f=>f.endsWith('.json'));
-  return {root,api,heads,deps,send,remove,verify,deletes,receipts};
+  return {root,api,heads,deps,server,hooks,helper,send,remove,verify,pushes,receipts,move,remote:()=>remote(BRANCH)};
 }

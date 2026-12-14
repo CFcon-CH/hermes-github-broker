@@ -81,6 +81,20 @@ export function cleanRepo(cwd:string, root:string):CleanRepo {
   // An alternates line starting with # or a quote is special; an absolute path starts with neither.
   /* c8 ignore next */ // Git only names an existing object directory.
   if (!toplevel || !objects || extra!==undefined || /[\r\n]/.test(objects) || !path.isAbsolute(objects) || !fs.statSync(objects,{throwIfNoEntry:false})?.isDirectory()) fail('target-refused');
+  const {dir,dispose}=privateRepo(root,objects);
+  const read:Read=shas=>{
+    const exe=trustedGit();
+    try { return execFileSync(exe,['--git-dir',dir,'cat-file','--batch'],{cwd:dir,env:cleanEnv(dir),input:`${shas.join('\n')}\n`,windowsHide:true,timeout:30000,maxBuffer:256*1024*1024,stdio:['pipe','pipe','ignore']}); }
+    /* c8 ignore next */ // cat-file --batch reports missing objects inline; only a crashed git throws.
+    catch { return undefined; }
+  };
+  return {dir,toplevel,dispose,read,git:args=>git(dir,['--git-dir',dir,...args],cleanEnv(dir))};
+}
+/**
+ * The broker-owned bare repository of cleanRepo, without objects of its own; `objects` (an absolute
+ * object directory) becomes its only alternate. A branch deletion needs no objects and borrows none.
+ */
+export function privateRepo(root:string, objects?:string):{dir:string; dispose:()=>void} {
   protectedDirectory(root);
   // A live push's repository is younger than its timeouts; an older one is a crash leftover.
   try {
@@ -98,17 +112,11 @@ export function cleanRepo(cwd:string, root:string):CleanRepo {
     if (process.platform!=='win32' && (!s.isDirectory() || s.uid!==process.getuid?.() || s.mode & 0o077)) fail('target-refused');
     fs.mkdirSync(path.join(dir,'refs'));fs.mkdirSync(path.join(dir,'objects','info'),{recursive:true});
     fs.writeFileSync(path.join(dir,'HEAD'),'ref: refs/heads/broker\n');
-    fs.writeFileSync(path.join(dir,'objects','info','alternates'),`${objects.split(path.sep).join('/')}\n`);
+    if (objects) fs.writeFileSync(path.join(dir,'objects','info','alternates'),`${objects.split(path.sep).join('/')}\n`);
     fs.writeFileSync(path.join(dir,'config'),CLEAN_CONFIG);
     fs.writeFileSync(path.join(dir,'gitconfig'),'');
   } catch (e) { dispose();throw e; }
-  const read:Read=shas=>{
-    const exe=trustedGit();
-    try { return execFileSync(exe,['--git-dir',dir,'cat-file','--batch'],{cwd:dir,env:cleanEnv(dir),input:`${shas.join('\n')}\n`,windowsHide:true,timeout:30000,maxBuffer:256*1024*1024,stdio:['pipe','pipe','ignore']}); }
-    /* c8 ignore next */ // cat-file --batch reports missing objects inline; only a crashed git throws.
-    catch { return undefined; }
-  };
-  return {dir,toplevel,dispose,read,git:args=>git(dir,['--git-dir',dir,...args],cleanEnv(dir))};
+  return {dir,dispose};
 }
 /** One `!` helper command: single-quoted paths with forward slashes, then the operation ID. */
 export function helperCommand(node:string, script:string, operationId:string):string {
@@ -118,12 +126,15 @@ export function helperCommand(node:string, script:string, operationId:string):st
 /**
  * The fixed push. The empty helper first resets every configured helper (manager,
  * keychain, store), so only the broker's own helper can answer; no extra header,
- * askpass or non-HTTP transport. No force, no delete, no tag: one fast-forward
- * branch refspec.
+ * askpass or non-HTTP transport. One refspec, no `+`, no tag: a fast-forward of one branch
+ * (`sha:refs/heads/<branch>`), or the deletion of one branch (`:refs/heads/<branch>`) bound by
+ * `lease` (`refs/heads/<branch>:<sha>`). The lease makes git refuse unless the remote advertises
+ * the branch at that sha, and the update git then sends names that value as the ref's old value,
+ * which the server's ref transaction enforces: a branch moved after admission is never deleted.
  */
-export function pushArgs(helper:string, url:string, sha:string, branch:string):string[] {
+export function pushArgs(helper:string, url:string, refspec:string, lease?:string):string[] {
   return ['-c','credential.helper=','-c',`credential.helper=${helper}`,'-c','credential.useHttpPath=true','-c','http.extraHeader=','-c','core.askPass=',
-    '-c','protocol.ssh.allow=never','-c','protocol.git.allow=never','-c','protocol.file.allow=never','push','--porcelain',url,`${sha}:refs/heads/${branch}`];
+    '-c','protocol.ssh.allow=never','-c','protocol.git.allow=never','-c','protocol.file.allow=never','push','--porcelain',...(lease?[`--force-with-lease=${lease}`]:[]),url,refspec];
 }
 export function helperScript(runtime:Runtime):string {
   return fileURLToPath(new URL(`./github-${runtime}-credential.mts`,import.meta.url));
@@ -135,8 +146,31 @@ export async function remoteSha(c:Context, branch:string, code:'target-refused'|
   if (ref.ref!==`refs/heads/${branch}` || object?.type!=='commit' || typeof object.sha!=='string' || !SHA.test(object.sha)) fail(code);
   return object.sha;
 }
-function run(dir:string, args:string[], env:NodeJS.ProcessEnv):Promise<boolean> {
-  return new Promise(resolve=>{execFile(trustedGit(),args,{cwd:dir,env,timeout:120000,windowsHide:true,maxBuffer:1024*1024},error=>resolve(!error));});
+/** git's exit status and its porcelain report (stdout). */
+export type PushResult = {ok:boolean; out:string};
+function run(dir:string, args:string[], env:NodeJS.ProcessEnv):Promise<PushResult> {
+  return new Promise(resolve=>{execFile(trustedGit(),args,{cwd:dir,env,timeout:120000,windowsHide:true,maxBuffer:1024*1024,encoding:'utf8'},(error,out)=>resolve({ok:!error,out}));});
+}
+/**
+ * The broker's one git push of an operation, shared by branch.push and branch.delete: in a fresh
+ * private repository (with the checkout's objects when `objects` is set), to the repository's
+ * fixed URL, with only the broker's credential helper and the constructed environment. The
+ * operation's one credential grant exists only for the duration of the git child.
+ */
+export async function brokerPush(c:Context, objects:boolean, refspec:string, lease?:string):Promise<PushResult> {
+  /* c8 ignore next */ // Production default; tests push to a loopback remote.
+  const url=c.deps.push?.url ?? `https://github.com/${c.repo.slug}.git`;
+  /* c8 ignore next */ // Production default; tests inject a fake helper.
+  const helper=helperCommand(process.execPath,c.deps.push?.helperScript ?? helperScript(c.runtime),c.request.operationId);
+  /* c8 ignore next */ // Production defaults; tests inject the checkout and the broker root.
+  const root=c.deps.root ?? canonicalRoot(), repo=objects ? cleanRepo(c.deps.cwd ?? process.cwd(),root) : privateRepo(root);
+  try {
+    // No repository hook runs here: the clean repository has none and no hooksPath.
+    // The grant's nonce exists only in this child's environment, never in argv or a file.
+    const {nonce,revoke}=c.permit();
+    try { return await run(repo.dir,['--git-dir',repo.dir,...pushArgs(helper,url,refspec,lease)],{...cleanEnv(repo.dir),HERMES_BROKER_PUSH_GRANT:nonce}); }
+    finally { revoke(); }
+  } finally { repo.dispose(); }
 }
 export const pushHandler: Handler = {
   kind:'push',
@@ -157,20 +191,7 @@ export const pushHandler: Handler = {
     return {branch,sha,admittedAt:c.now};
   },
   async mutate(c, receipt) {
-    /* c8 ignore next */ // Production default; tests push to a loopback remote.
-    const url=c.deps.push?.url ?? `https://github.com/${c.repo.slug}.git`;
-    /* c8 ignore next */ // Production default; tests inject a fake helper.
-    const helper=helperCommand(process.execPath,c.deps.push?.helperScript ?? helperScript(c.runtime),c.request.operationId);
-    /* c8 ignore next */ // Production defaults; tests inject the checkout and the broker root.
-    const repo=cleanRepo(c.deps.cwd ?? process.cwd(),c.deps.root ?? canonicalRoot());
-    try {
-      // No repository hook runs here: the clean repository has none and no hooksPath.
-      // The grant's nonce exists only in this child's environment, never in argv or a file.
-      const {nonce,revoke}=c.permit();
-      try {
-        if (!await run(repo.dir,['--git-dir',repo.dir,...pushArgs(helper,url,receipt.sha!,receipt.branch!)],{...cleanEnv(repo.dir),HERMES_BROKER_PUSH_GRANT:nonce})) fail('outcome-unknown');
-      } finally { revoke(); }
-    } finally { repo.dispose(); }
+    if (!(await brokerPush(c,true,`${receipt.sha}:refs/heads/${receipt.branch}`)).ok) fail('outcome-unknown');
     return {};
   },
   known:receipt=>typeof receipt.branch==='string' && typeof receipt.sha==='string',

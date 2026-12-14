@@ -4,9 +4,11 @@ import { randomUUID } from 'node:crypto';
 import { branchDeleteHandler } from './branch-delete.mts';
 import { ABSENT } from './transport.mts';
 import { BOTS, stubWindowsAcl } from './flow.fixture.mts';
+import { isolateProcess } from './git-push.fixture.mts';
 import { BRANCH, HEAD, repository, setup } from './branch-delete.fixture.mts';
 stubWindowsAcl();
-type S = ReturnType<typeof setup>;
+isolateProcess();
+type S = Awaited<ReturnType<typeof setup>>;
 const OTHER = 'd'.repeat(40);
 const pull = (n:number, extra:Record<string,unknown>={}) => ({id:8000+n,number:n,state:'closed',user:{id:BOTS[0].id,login:BOTS[0].login,type:'Bot'},
   base:{ref:'main',repo:{full_name:repository}},head:{ref:BRANCH,sha:HEAD,repo:{full_name:repository}},...extra});
@@ -34,22 +36,22 @@ const cases:[string,string,(s:S)=>Record<string,unknown>|void][] = [
   ['protected-branch','a branch without a protected flag',s=>{ s.api.control.protectedBranch=undefined; }],
   ['head-moved','a branch head that moved after the pull closed',s=>{ s.heads.set(BRANCH,OTHER); }],
 ];
-for (const [reason,name,arrange] of cases) test(`refuses ${name} with ${reason}, no DELETE and no receipt`,async t=>{
-  const s=setup(t), extra=arrange(s) ?? {};
+for (const [reason,name,arrange] of cases) test(`refuses ${name} with ${reason}, no push and no receipt`,async t=>{
+  const s=await setup(t), extra=arrange(s) ?? {};
   const result=await s.remove(randomUUID(),extra);
   assert.equal(result.ok,false);assert.equal(result.error,'target-refused',JSON.stringify(result));assert.equal(result.reason,reason);
-  assert.equal(result.result,undefined);assert.equal(s.deletes().length,0);assert.deepEqual(s.receipts(),[]);
+  assert.equal(result.result,undefined);assert.equal(s.pushes(),0);assert.equal(s.remote(),HEAD);assert.deepEqual(s.receipts(),[]);
 });
 test('a pull of another configured bot is accepted when the policy allows that author',async t=>{
-  const s=setup(t,'codex',p=>{p.runtimes.codex.allowedAuthorBotIds=[BOTS[1].id,BOTS[0].id];},{user:{id:BOTS[0].id,login:BOTS[0].login,type:'Bot'}});
+  const s=await setup(t,'codex',p=>{p.runtimes.codex.allowedAuthorBotIds=[BOTS[1].id,BOTS[0].id];},{user:{id:BOTS[0].id,login:BOTS[0].login,type:'Bot'}});
   const result=await s.remove();assert.equal(result.ok,true,JSON.stringify(result));assert.equal(result.result,'deleted');
 });
 test('a merged closed pull is accepted',async t=>{
-  const s=setup(t,'claude',()=>{},{merged:true});
+  const s=await setup(t,'claude',()=>{},{merged:true});
   assert.equal((await s.remove()).result,'deleted');
 });
 test('a refusal is reported with the fixed reason and nothing else new',async t=>{
-  const s=setup(t), operationId=randomUUID();s.api.control.rules=[{type:'deletion'}];
+  const s=await setup(t), operationId=randomUUID();s.api.control.rules=[{type:'deletion'}];
   const result=await s.remove(operationId);
   assert.deepEqual(result,{ok:false,error:'target-refused',reason:'branch-rules',operationId,runtime:'claude',repository,operation:'branch.delete'});
   s.api.control.rules=[];
@@ -67,13 +69,13 @@ function context(answers:Record<string,unknown>, target:Record<string,unknown>={
     const key=endpoint.includes('head=')?'head':endpoint.includes('base=')?'base':endpoint.includes('/rules/')?'rules':endpoint.includes('/git/ref/pull/')?'ref':'branch';
     return all[key];
   };
-  return {calls,c:{http,token:'t',target,request:{operationId:randomUUID(),repository,operation:'branch.delete',branch:BRANCH,sha:HEAD,prNumber:80},
+  return {calls,c:{http,token:'t',now:1000,target,request:{operationId:randomUUID(),repository,operation:'branch.delete',branch:BRANCH,sha:HEAD,prNumber:80},
     identity:{botId:BOTS[0].id,botLogin:BOTS[0].login,authorEmails:[`${BOTS[0].id}+${BOTS[0].login}@users.noreply.github.com`],repositories:[{slug:repository,id:55}]},repo:{slug:repository,id:55}} as any};
 }
 const refusal = (reason:string) => ({message:'target-refused',reason});
 test('the handler admits the well-formed answers and returns the receipt fields',async()=>{
-  assert.deepEqual(await branchDeleteHandler.preflight(context({}).c),{branch:BRANCH,sha:HEAD,prNumber:80,targetId:8080});
-  assert.deepEqual(await branchDeleteHandler.preflight(context({branch:ABSENT}).c),{branch:BRANCH,sha:HEAD,prNumber:80,targetId:8080,result:'absent'});
+  assert.deepEqual(await branchDeleteHandler.preflight(context({}).c),{branch:BRANCH,sha:HEAD,prNumber:80,targetId:8080,admittedAt:1000});
+  assert.deepEqual(await branchDeleteHandler.preflight(context({branch:ABSENT}).c),{branch:BRANCH,sha:HEAD,prNumber:80,targetId:8080,admittedAt:1000,result:'absent'});
 });
 const malformed:[string,Record<string,unknown>,Record<string,unknown>?][] = [
   ['unexpected-answer',{},{}],

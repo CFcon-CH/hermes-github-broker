@@ -4,9 +4,11 @@
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
-export type GitServer = {url:(slug:string)=>string; close:()=>Promise<void>; authorized:string[]; refused:number};
-export async function gitServer(projectRoot:string, password:string):Promise<GitServer> {
-  const state={authorized:[] as string[],refused:0};
+/** `updates` counts authorized receive-pack POSTs: ref updates that reached the server. */
+export type GitServer = {url:(slug:string)=>string; close:()=>Promise<void>; authorized:string[]; refused:number; updates:number};
+/** `hooks.beforeUpdate` runs when an authorized ref update arrives, before the server reads it. */
+export async function gitServer(projectRoot:string, password:string, hooks:{beforeUpdate?:()=>void}={}):Promise<GitServer> {
+  const state={authorized:[] as string[],refused:0,updates:0};
   const server=http.createServer((req,res)=>{
     const header=req.headers.authorization??'';
     const decoded=header.startsWith('Basic ')?Buffer.from(header.slice(6),'base64').toString('utf8'):'';
@@ -16,6 +18,7 @@ export async function gitServer(projectRoot:string, password:string):Promise<Git
     }
     state.authorized.push(decoded.slice(0,split));
     const url=new URL(req.url??'/','http://127.0.0.1');
+    if(req.method==='POST'&&url.pathname.endsWith('/git-receive-pack')) {state.updates++;hooks.beforeUpdate?.();}
     const child=spawn('git',['http-backend'],{windowsHide:true,env:{...process.env,GIT_PROJECT_ROOT:projectRoot,GIT_HTTP_EXPORT_ALL:'1',
       PATH_INFO:decodeURIComponent(url.pathname),QUERY_STRING:url.search.slice(1),REQUEST_METHOD:req.method??'GET',
       CONTENT_TYPE:req.headers['content-type']??'',HTTP_CONTENT_ENCODING:String(req.headers['content-encoding']??''),
@@ -39,5 +42,6 @@ export async function gitServer(projectRoot:string, password:string):Promise<Git
     close:()=>new Promise<void>(resolve=>{server.closeAllConnections();server.close(()=>resolve());}),
     get authorized(){return state.authorized;},
     get refused(){return state.refused;},
+    get updates(){return state.updates;},
   };
 }
