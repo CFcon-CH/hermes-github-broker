@@ -72,6 +72,17 @@ async function setup():Promise<void> {
     let blocked=false;try{probe();}catch(e){blocked=e instanceof Error&&e.message==='fixture-boundary-refused';}ensure(blocked);
   }
   let blocked=false;try{await fetch('https://example.invalid/fixture-canary');}catch(e){blocked=e instanceof Error&&e.message==='fixture-boundary-refused';}ensure(blocked);
+  if(process.platform==='win32') {
+    // Windows only: the fixed PowerShell ACL probe answers 'ok' inside the synthetic
+    // private tree (control-flow evidence, never ACL evidence); every other child
+    // process stays refused.
+    const privateRoot=path.join(config.home,'.hermes','github-broker');
+    childProcess.spawnSync=((command:string,_args:unknown,options:{input?:unknown})=>{
+      const target=String(options?.input);
+      ensure(/^[A-Za-z]:\\Windows\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/i.test(String(command)));
+      return target===privateRoot||target.startsWith(privateRoot+path.sep)?{status:0,signal:null,stdout:'ok',stderr:''}:{status:1,signal:null,stdout:'refused',stderr:''};
+    }) as unknown as typeof childProcess.spawnSync;
+  }
   os.userInfo=(()=>({homedir:config.home,uid:process.getuid?.()??0,gid:process.getgid?.()??0,username:'synthetic',shell:null})) as typeof os.userInfo;
   os.homedir=()=>config.home;
   const calls=path.join(config.home,'calls.jsonl'),effects=path.join(config.home,'effects.jsonl');

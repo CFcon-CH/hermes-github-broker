@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { TestContext } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,12 +10,13 @@ import { transport } from './transport.mts';
 import { canonicalRoot, validatePolicy } from './config.mts';
 import { readProtected } from './key-access.mts';
 import { ReceiptStore } from './receipt.mts';
+import { privateTree } from './flow.fixture.mts';
 const pair = generateKeyPairSync('rsa',{modulusLength:2048});
 const key = Buffer.from(pair.privateKey.export({format:'pem',type:'pkcs8'}));
 const now = Date.now();
 const identity = {appId:11,clientId:'Iv.synthetic',botId:33,botLogin:'synthetic[bot]',installationId:44,keyRef:'synthetic.pem',operations:['issue.create','issue.comment','issue.update'] as const,repositories:[{slug:'example/project',id:55}]};
 const request = {operationId:'550e8400-e29b-41d4-a716-446655440000', repository:'example/project',operation:'issue.create' as const,title:'Synthetic'};
-function temp(t: {after:(fn:()=>void)=>void}) { const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'github-broker-security-'))); t.after(()=>fs.rmSync(root,{recursive:true,force:true})); return root; }
+const temp=(t:TestContext, windowsReceipts=true) => privateTree(t,'github-broker-security-',{windowsReceipts});
 test('RS256 signature and bounded claims are real',()=> {
   const token=jwt(key,identity.clientId,now), [header,body,signature]=token.split('.');
   assert.equal(verify('RSA-SHA256',Buffer.from(`${header}.${body}`),pair.publicKey,Buffer.from(signature,'base64url')),true);
@@ -76,14 +78,16 @@ test('authentication accepts the dotted installation-token format and still refu
   for (const token of ['ghs_synthetic token','ghs_synthetic/slash','ghs_synthetic\nline']) await assert.rejects(authenticate(answers(token),key,{...identity,operations:[...identity.operations]},identity.repositories[0],now),{message:'auth-refused'});
 });
 test('selected protected file refuses symlink, mode, absent path and unsafe ancestor',async(t)=> {
-  const root=temp(t);fs.writeFileSync(path.join(root,'selected.pem'),key,{mode:0o600});assert.deepEqual(await readProtected(root,'selected.pem',16384),key);
+  const {root,refuse}=temp(t);fs.writeFileSync(path.join(root,'selected.pem'),key,{mode:0o600});assert.deepEqual(await readProtected(root,'selected.pem',16384),key);
   fs.linkSync(path.join(root,'selected.pem'),path.join(root,'hardlink.pem'));await assert.rejects(readProtected(root,'selected.pem',16384));fs.unlinkSync(path.join(root,'hardlink.pem'));
   fs.symlinkSync(path.join(root,'selected.pem'),path.join(root,'linked.pem'));await assert.rejects(readProtected(root,'linked.pem',16384));
-  fs.chmodSync(path.join(root,'selected.pem'),0o644);await assert.rejects(readProtected(root,'selected.pem',16384));
-  await assert.rejects(readProtected(root,'missing.pem',16384));fs.chmodSync(root,0o777);await assert.rejects(readProtected(root,'selected.pem',16384));
+  // A readable mode on POSIX, an unsafe ACL (the refusing probe answer) on Windows.
+  fs.chmodSync(path.join(root,'selected.pem'),0o644);const release=refuse(path.join(root,'selected.pem'));await assert.rejects(readProtected(root,'selected.pem',16384));
+  release();fs.chmodSync(path.join(root,'selected.pem'),0o600);assert.deepEqual(await readProtected(root,'selected.pem',16384),key);
+  await assert.rejects(readProtected(root,'missing.pem',16384));fs.chmodSync(root,0o777);refuse(root);await assert.rejects(readProtected(root,'selected.pem',16384));
 });
 test('durable receipts prevent conflict, ambiguous replay and parallel admission',async(t)=> {
-  const root=temp(t), a=new ReceiptStore(root,'claude',11,'example/project',request.operationId);
+  const {root}=temp(t), a=new ReceiptStore(root,'claude',11,'example/project',request.operationId);
   const lease=a.acquire();assert.throws(()=>a.acquire(),{message:'operation-busy'});
   const hash=a.digest(request);a.write({version:1,digest:hash,operation:'issue.create',status:'pending',fieldHashes:a.fieldHashes(request)});
   assert.equal(a.read()?.status,'pending');assert.equal(JSON.stringify(a.read()).includes('Synthetic'),false);
@@ -97,7 +101,7 @@ test('transport deadline aborts an unresponsive request',async(t)=> {
   await assert.rejects(pending,{message:'transport-failed'});
 });
 test('malformed/symlink receipts fail closed and existing locks are never age-stolen',t=> {
-  const root=temp(t),a=new ReceiptStore(root,'claude',11,'example/project',request.operationId);
+  const {root}=temp(t),a=new ReceiptStore(root,'claude',11,'example/project',request.operationId);
   fs.writeFileSync(a.file,'{"raw":"private-canary"}',{mode:0o600});assert.throws(()=>a.read(),{message:'receipt-invalid'});
   fs.unlinkSync(a.file);fs.symlinkSync(path.join(root,'missing'),a.file);assert.throws(()=>a.read(),{message:'receipt-invalid'});
   fs.writeFileSync(a.lock,'',{mode:0o600});fs.utimesSync(a.lock,new Date(0),new Date(0));assert.throws(()=>a.acquire(),{message:'operation-busy'});
@@ -109,13 +113,15 @@ test('canonical root uses OS account metadata, never environment home selectors'
   assert.equal(canonicalRoot(),path.join('/synthetic-os-account','.hermes','github-broker'));
 });
 test('read-only receipt construction never creates its missing directory',t=>{
-  const root=temp(t);
+  const {root}=temp(t,false);
   assert.throws(()=>new ReceiptStore(root,'claude',11,'example/project',request.operationId,false),{message:'receipt-invalid'});
   assert.equal(fs.existsSync(path.join(root,'receipts')),false);
-  const mutation=new ReceiptStore(root,'claude',11,'example/project',request.operationId);assert.ok(fs.existsSync(mutation.directory));
+  // Windows cannot give a new directory a checked private ACL, so even a mutation refuses there.
+  if (process.platform==='win32') {assert.throws(()=>new ReceiptStore(root,'claude',11,'example/project',request.operationId),{message:'receipt-invalid'});assert.equal(fs.existsSync(path.join(root,'receipts')),false);}
+  else {const mutation=new ReceiptStore(root,'claude',11,'example/project',request.operationId);assert.ok(fs.existsSync(mutation.directory));}
 });
 test('protected snapshot refuses a path replacement during the descriptor read',async t=>{
-  const root=temp(t),target=path.join(root,'snapshot.json'),replacement=path.join(root,'replacement.json');
+  const {root}=temp(t),target=path.join(root,'snapshot.json'),replacement=path.join(root,'replacement.json');
   fs.writeFileSync(target,'{"version":1}',{mode:0o600});fs.writeFileSync(replacement,'{"version":2}',{mode:0o600});
   const original=fs.readSync;let replaced=false;
   t.mock.method(fs,'readSync',(...args:unknown[])=>{const result=Reflect.apply(original,fs,args);if(!replaced){replaced=true;fs.renameSync(replacement,target);}return result;});

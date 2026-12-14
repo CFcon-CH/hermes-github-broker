@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { pathToFileURL } from 'node:url';
 const sourceRoot=import.meta.dirname;
 const key=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'});
 type Runtime='claude'|'codex';
@@ -18,6 +19,8 @@ const originalHome=process.env.HOME,originalCodexHome=process.env.CODEX_HOME;
 function fixture(t:TestContext) {
   const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'hermes-github-broker-process-')));
   const root=path.join(home,'.hermes','github-broker');fs.mkdirSync(path.join(root,'keys'),{recursive:true,mode:0o700});
+  // The broker never creates a receipt directory on Windows; the installer provisions it.
+  if(process.platform==='win32')fs.mkdirSync(path.join(root,'receipts'),{mode:0o700});
   const runtimes=Object.fromEntries(['claude','codex'].map((runtime,index)=>[runtime,{appId:10+index,clientId:`Iv.fixture${index}`,botId:20+index,botLogin:`fixture${index}[bot]`,installationId:30+index,keyRef:`fixture${index}.pem`,operations:['issue.create','issue.comment','issue.update'],repositories:[{slug:'example/project',id:40}]}]));
   fs.writeFileSync(path.join(root,'policy.json'),JSON.stringify({version:1,enabled:true,runtimes}),{mode:0o600});
   for(const name of ['fixture0.pem','fixture1.pem'])fs.writeFileSync(path.join(root,'keys',name),key,{mode:0o600});
@@ -25,7 +28,7 @@ function fixture(t:TestContext) {
   const lines=(name:string):Reply[]=>{const file=path.join(home,`${name}.jsonl`);return fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').filter(Boolean).map(line=>JSON.parse(line)):[];};
   const receipts=():Reply[]=>{const dir=path.join(root,'receipts');return fs.existsSync(dir)?fs.readdirSync(dir).filter(n=>n.endsWith('.json')).map(n=>JSON.parse(fs.readFileSync(path.join(dir,n),'utf8'))):[];};
   async function launch(runtime:Runtime,request:Reply,phase:Phase='normal') {
-    const child=spawn(process.execPath,['--disable-warning=ExperimentalWarning','--import',path.join(sourceRoot,'process-functional.fixture.mts'),path.join(sourceRoot,`github-${runtime}.mts`)],{env:{},stdio:['pipe','pipe','pipe','ipc']});children.push(child);
+    const child=spawn(process.execPath,['--disable-warning=ExperimentalWarning','--import',pathToFileURL(path.join(sourceRoot,'process-functional.fixture.mts')).href,path.join(sourceRoot,`github-${runtime}.mts`)],{env:{},stdio:['pipe','pipe','pipe','ipc']});children.push(child);
     let stdout='',stderr='',closed=false;
     const events:string[]=[];child.on('message',(message:unknown)=>{if(message&&typeof message==='object'&&'event'in message)events.push(String(message.event));});
     child.stdout!.on('data',chunk=>{stdout+=String(chunk);if(stdout.length>16384)child.kill('SIGKILL');});
@@ -113,7 +116,7 @@ for(const runtime of ['claude','codex'] as const) {
     assert.deepEqual(f.snapshot(),saved);assert.equal(f.lines('effects').length,1);matrix.push({runtime,case:'dual retained-lock readers',status:'PASS'});
   });
   test(`${runtime}: missing directory and receipt verification creates no local state`,{timeout:30000},async t=>{
-    const f=fixture(t),request=verify(create()),dir=path.join(f.root,'receipts');
+    const f=fixture(t),request=verify(create()),dir=path.join(f.root,'receipts');fs.rmSync(dir,{recursive:true,force:true});
     for(const exists of [false,true]){if(exists)fs.mkdirSync(dir,{mode:0o700});const reader=await f.launch(runtime,request),result=await reader.result();assert.equal(result.reply.error,'receipt-invalid');assert.equal(result.reply.targetId,undefined);assert.equal(result.reply.issueNumber,undefined);assert.equal(fs.existsSync(dir),exists);if(exists)assert.deepEqual(fs.readdirSync(dir),[]);assert.equal(reader.events.some(e=>e.startsWith('state-write:')),false);assert.equal(f.lines('calls').length,0);}
     matrix.push({runtime,case:'missing readonly state',status:'PASS',writes:0,providerCalls:0});
   });
@@ -127,7 +130,7 @@ test('one UUID uses the separately approved runtime/App namespaces',{timeout:300
   assert.equal(f.receipts().length,2);assert.equal(f.lines('effects').length,2);matrix.push({case:'separate runtime/App namespaces',status:'PASS',businessEffects:2});
 });
 test('preload refusal prevents production import and leaves parent environment untouched',{timeout:15000},async t=>{
-  const f=fixture(t),child=spawn(process.execPath,['--disable-warning=ExperimentalWarning','--import',path.join(sourceRoot,'process-functional.fixture.mts'),path.join(sourceRoot,'github-claude.mts')],{env:{},stdio:['pipe','pipe','pipe','ipc']});f.children.push(child);
+  const f=fixture(t),child=spawn(process.execPath,['--disable-warning=ExperimentalWarning','--import',pathToFileURL(path.join(sourceRoot,'process-functional.fixture.mts')).href,path.join(sourceRoot,'github-claude.mts')],{env:{},stdio:['pipe','pipe','pipe','ipc']});f.children.push(child);
   let outputBytes=0,failed=false;child.stdout!.on('data',b=>{outputBytes+=b.length;});child.stderr!.on('data',b=>{outputBytes+=b.length;});child.on('message',(m:unknown)=>{if(m&&typeof m==='object'&&'event'in m&&m.event==='fixture-failed')failed=true;});
   const done=once(child,'close'),timer=setTimeout(()=>child.kill('SIGKILL'),10000);
   child.send({home:'/__forbidden_fixture_canary__',sourceRoot,phase:'normal'});child.stdin!.end(JSON.stringify(create()));
