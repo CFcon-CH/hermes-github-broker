@@ -1,27 +1,31 @@
 """End to end: the plugin runs the real broker under Node, with a synthetic OS account home.
 
-The broker takes its root from os.userInfo(), never from HOME, so a test-only Node preload
-(passed through NODE_OPTIONS, which the plugin forwards) points it at a temporary home. On
-Windows the preload also answers the fixed PowerShell ACL probe, as the broker's own flow
-tests do: that is control-flow evidence, not ACL evidence. No key, token or network is used.
+The broker takes its root from os.userInfo(), never from HOME, and the plugin passes Node no
+NODE_OPTIONS or any other inherited variable. So each test points broker_dir at its own
+directory holding a test-only bootstrap named github-<identity>.mts: it replaces os.userInfo()
+with the synthetic home, on Windows answers the fixed PowerShell ACL probe as the broker's own
+flow tests do (control-flow evidence, not ACL evidence), and then starts the real entrypoint as
+the main module. No key, token or network is used.
 """
 import json
 import os
 import re
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
-from plugin.runner import invoke
+from plugin.runner import DEFAULT_BROKER_DIR, invoke
 
 NODE = shutil.which('node')
 REPO = 'example/project'
-PRELOAD = r"""
+BOOTSTRAP = r"""
 import os from 'node:os';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
-const homedir = process.env.GITHUB_BROKER_TEST_HOME;
+import { pathToFileURL } from 'node:url';
+const homedir = %(home)s;
 os.userInfo = () => ({ username: 'synthetic', uid: -1, gid: -1, shell: null, homedir });
 if (process.platform === 'win32') {
   const original = childProcess.spawnSync;
@@ -30,7 +34,16 @@ if (process.platform === 'win32') {
     : Reflect.apply(original, childProcess, [command, ...rest]);
 }
 syncBuiltinESMExports();
+process.argv[1] = %(entry)s;
+await import(pathToFileURL(process.argv[1]).href);
 """
+# Settings Node or a proxy-aware program would honour; none may reach the broker.
+AMBIENT = {
+    'NODE_OPTIONS': '--require=/nonexistent/hermes-preload.js', 'NODE_PATH': '/nonexistent', 'NODE_EXTRA_CA_CERTS': '/nonexistent.pem',
+    'NODE_TLS_REJECT_UNAUTHORIZED': '0', 'NODE_V8_COVERAGE': '/nonexistent', 'HTTPS_PROXY': 'http://127.0.0.1:9',
+    'HTTP_PROXY': 'http://127.0.0.1:9', 'ALL_PROXY': 'http://127.0.0.1:9', 'SSL_CERT_FILE': '/nonexistent.pem',
+    'GH_TOKEN': 'ambient', 'GITHUB_TOKEN': 'ambient', 'GIT_CONFIG_PARAMETERS': "'http.extraHeader=x'",
+}
 
 
 def node_supports_type_stripping() -> bool:
@@ -46,16 +59,18 @@ pytestmark = pytest.mark.skipif(not node_supports_type_stripping(), reason='need
 
 
 @pytest.fixture
-def home(tmp_path, monkeypatch):
-    """A private synthetic home and the preload that makes the broker use it."""
+def home(tmp_path):
+    """A private synthetic home and a broker directory whose entrypoints start the real broker in it."""
     home = tmp_path / 'home'
     home.mkdir(mode=0o700)
     os.chmod(tmp_path, 0o700)
-    preload = tmp_path / 'preload.mjs'
-    preload.write_text(PRELOAD, encoding='utf-8')
-    monkeypatch.setenv('GITHUB_BROKER_TEST_HOME', str(home))
-    monkeypatch.setenv('NODE_OPTIONS', f'--import={preload.as_uri()} --disable-warning=ExperimentalWarning')
-    return home
+    bootstrap = tmp_path / 'bootstrap'
+    bootstrap.mkdir()
+    for identity in ('claude', 'codex', 'qwen'):
+        entry = str(DEFAULT_BROKER_DIR / f'github-{identity}.mts')
+        source = BOOTSTRAP % {'home': json.dumps(str(home)), 'entry': json.dumps(entry)}
+        (bootstrap / f'github-{identity}.mts').write_text(source, encoding='utf-8')
+    return SimpleNamespace(path=home, broker_dir=str(bootstrap))
 
 
 def write_policy(home):
@@ -71,14 +86,20 @@ def write_policy(home):
     os.chmod(policy, 0o600)
 
 
-def settings(identity):
-    values = {'identity': identity, 'node_path': NODE, 'timeout_seconds': 60}
+def settings(identity, broker_dir):
+    values = {'identity': identity, 'node_path': NODE, 'broker_dir': broker_dir, 'timeout_seconds': 60}
     return lambda key, default=None: values.get(key, default)
 
 
-def test_identity_runs_the_real_broker(home):
-    write_policy(home)
-    result = json.loads(invoke('github_identity', {'repository': REPO}, settings('claude')))
+@pytest.fixture
+def ambient(monkeypatch):
+    for key, value in AMBIENT.items():
+        monkeypatch.setenv(key, value)
+
+
+def test_identity_runs_the_real_broker_without_the_ambient_environment(home, ambient):
+    write_policy(home.path)
+    result = json.loads(invoke('github_identity', {'repository': REPO}, settings('claude', home.broker_dir)))
     assert result['ok'] is True, result
     assert result['runtime'] == 'claude' and result['operation'] == 'identity' and result['repository'] == REPO
     assert result['name'] == 'synthetic-claude[bot]'
@@ -86,12 +107,26 @@ def test_identity_runs_the_real_broker(home):
 
 
 def test_a_missing_policy_disables_every_write(home):
-    result = json.loads(invoke('github_issue_create', {'repository': REPO, 'title': 'Synthetic'}, settings('codex')))
+    result = json.loads(invoke('github_issue_create', {'repository': REPO, 'title': 'Synthetic'}, settings('codex', home.broker_dir)))
     assert result == {'ok': False, 'error': 'policy-disabled'}
-    assert not (home / '.hermes').exists()
+    assert not (home.path / '.hermes').exists()
 
 
 def test_an_identity_without_a_policy_entry_is_refused(home):
-    write_policy(home)
-    result = json.loads(invoke('github_identity', {'repository': REPO}, settings('qwen')))
+    write_policy(home.path)
+    result = json.loads(invoke('github_identity', {'repository': REPO}, settings('qwen', home.broker_dir)))
     assert result == {'ok': False, 'error': 'policy-invalid'}
+
+
+def test_node_sees_only_the_constructed_environment(tmp_path, ambient):
+    """A stand-in entrypoint reports the variable names its Node process sees, in a public field."""
+    script = tmp_path / 'github-claude.mts'
+    script.write_text(
+        "let input = ''; for await (const chunk of process.stdin) input += chunk;\n"
+        "const { operationId } = JSON.parse(input);\n"
+        "process.stdout.write(JSON.stringify({ ok: true, operationId, name: JSON.stringify(Object.keys(process.env).sort()) }));\n",
+        encoding='utf-8')
+    result = json.loads(invoke('github_identity', {'repository': REPO}, settings('claude', str(tmp_path))))
+    assert result['ok'] is True, result
+    expected = ['SystemRoot', 'WINDIR'] if os.name == 'nt' else []
+    assert json.loads(result['name']) == expected
