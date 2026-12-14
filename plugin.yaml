@@ -1,0 +1,46 @@
+name: github-broker
+version: "0.1.0"
+description: GitHub App broker tools. Each profile acts as its own bot on allowlisted public repositories; no gh, PAT or environment token is used.
+author: CFcon-CH
+manifest_version: 2
+api_version: 1
+license: Apache-2.0
+homepage: https://github.com/CFcon-CH/hermes-github-broker
+tags: [github, tools]
+provides_tools:
+  - github_identity
+  - github_verify
+  - github_issue_create
+  - github_issue_comment
+  - github_issue_update
+  - github_branch_push
+  - github_pr_create
+  - github_pr_update
+  - github_pr_comment
+  - github_pr_ready
+  - github_pr_merge
+  - github_run_rerun
+  - github_run_cancel
+  - github_branch_delete
+config_schema:
+  identity:
+    type: str
+    choices: [none, claude, codex, qwen]
+    default: none
+    label: Broker identity
+    description: The broker identity (GitHub App) this profile acts as. none refuses every call.
+  node_path:
+    type: str
+    default: node
+    label: Node.js executable
+    description: Node.js ^22.18 or >=23.6 that runs the broker. A name is looked up on PATH.
+  broker_dir:
+    type: str
+    default: ""
+    label: Broker directory
+    description: Directory that holds github-<identity>.mts. Empty uses the broker folder shipped with this plugin.
+  timeout_seconds:
+    type: int
+    default: 300
+    label: Timeout (seconds)
+    description: Upper bound for one broker call, 1 to 3600.
