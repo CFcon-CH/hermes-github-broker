@@ -75,6 +75,9 @@ test('receipt reader requires matching version, operation, target and state', t 
     { ...ready, runCreatedAt: '2026-02-30T12:00:00Z' }, { ...ready, status: 'pending' },
     { ...ready, readyConfirmed: undefined }, { ...ready, digest: 'short' },
     { ...ready, fieldHashes: { title: 17 } }, { ...ready, fieldHashes: { title: 'short' } },
+    // A one-element array coerces to its element as a string; each must still be refused.
+    { ...issue, operation: ['issue.create'] }, { ...push, operation: ['branch.push'] }, { ...push, status: ['verified'] },
+    { ...push, digest: [digest] }, { ...push, sha: [sha] }, { ...ready, sha: [sha] }, { ...ready, fieldHashes: { title: [digest] } },
   ];
   for (const receipt of invalid) {
     fs.writeFileSync(store.file, JSON.stringify(receipt));
