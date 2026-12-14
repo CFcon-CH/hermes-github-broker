@@ -123,8 +123,10 @@ def test_node_sees_only_the_constructed_environment(tmp_path, ambient):
     script = tmp_path / 'github-claude.mts'
     script.write_text(
         "let input = ''; for await (const chunk of process.stdin) input += chunk;\n"
-        "const { operationId } = JSON.parse(input);\n"
-        "process.stdout.write(JSON.stringify({ ok: true, operationId, name: JSON.stringify(Object.keys(process.env).sort()) }));\n",
+        "const { operationId, repository } = JSON.parse(input);\n"
+        "const name = JSON.stringify(Object.keys(process.env).sort());\n"
+        "process.stdout.write(JSON.stringify({ ok: true, operationId, runtime: 'claude', repository, operation: 'identity',"
+        " name, email: 'synthetic@example.com', bot: 'synthetic[bot]' }));\n",
         encoding='utf-8')
     result = json.loads(invoke('github_identity', {'repository': REPO}, settings('claude', str(tmp_path))))
     assert result['ok'] is True, result

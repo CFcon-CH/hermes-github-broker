@@ -1,7 +1,7 @@
 """The tool handler: settings, validation, the broker child process and its receipt."""
 import json
 import os
-import subprocess
+import shutil
 import sys
 import uuid
 from types import SimpleNamespace
@@ -14,7 +14,18 @@ from plugin.runner import DEFAULT_BROKER_DIR, handler, invoke
 REPO = 'example/project'
 SHA = 'a' * 40
 NODE = sys.executable
-RECEIPT = '{"ok":true,"operationId":"%s","status":"verified"}'
+# Values a successful receipt names where the request does not.
+VALUES = {'status': 'verified', 'attribution': 'bot-author', 'bot': 'x[bot]', 'name': 'x[bot]', 'email': 'x@example.com',
+          'issueNumber': 7, 'targetId': 90, 'branch': 'feat/x', 'sha': SHA, 'prNumber': 3, 'runId': 5, 'attempt': 1,
+          'result': 'deleted'}
+
+
+def success(request: dict, runtime: str = 'claude') -> dict:
+    """The complete receipt the broker returns for a successful request."""
+    body = {'ok': True, 'operationId': request['operationId'].lower(), 'runtime': runtime, 'repository': request['repository']}
+    for key in runner.SUCCESS_FIELDS[request['operation']]:
+        body[key] = request['operation'] if key == 'operation' else request.get(key, VALUES[key])
+    return body
 
 
 @pytest.fixture
@@ -29,12 +40,15 @@ def broker(tmp_path):
 def child(monkeypatch):
     """Records each run_child call and answers with `answer`: (exit code, stdout)."""
     calls = []
-    state = SimpleNamespace(calls=calls, answer=lambda request: (0, (RECEIPT % request['operationId'] + '\n').encode()))
+    state = SimpleNamespace(calls=calls, answer=None)
 
     def run(argv, data, cwd, timeout):
         request = json.loads(data)
-        calls.append(SimpleNamespace(argv=argv, request=request, cwd=cwd, timeout=timeout))
-        return state.answer(request)
+        calls.append(SimpleNamespace(argv=argv, request=request, data=data, cwd=cwd, timeout=timeout))
+        if state.answer:
+            return state.answer(request)
+        runtime = os.path.basename(argv[1])[len('github-'):-len('.mts')]
+        return 0, (json.dumps(success(request, runtime)) + '\n').encode()
     monkeypatch.setattr(runner, 'run_child', run)
     return state
 
@@ -83,7 +97,7 @@ def test_runs_the_identity_entrypoint_with_the_request_on_stdin(config, child, b
     values = settings(broker, identity=identity, timeout_seconds=42)
     result = invoke('github_issue_create', {'repository': REPO, 'title': 'T', 'labels': ['bug']}, config(values))
     [call] = child.calls
-    assert json.loads(result) == {'ok': True, 'operationId': call.request['operationId'], 'status': 'verified'}
+    assert json.loads(result) == success(call.request, identity)
     assert call.argv == [real(NODE), real(broker / f'github-{identity}.mts')]
     assert call.cwd == real(broker) and call.timeout == 42
     assert call.request['operation'] == 'issue.create'
@@ -100,7 +114,6 @@ def test_every_write_gets_a_fresh_operation_id(config, child, broker):
 
 def test_verify_keeps_the_earlier_operation_id_and_accepts_its_lowercase_echo(config, child, broker):
     earlier = str(uuid.uuid4()).upper()
-    child.answer = lambda request: (0, (RECEIPT % request['operationId'].lower()).encode())
     result = json.loads(invoke('github_verify', {'repository': REPO, 'operationId': earlier}, config(settings(broker))))
     assert child.calls[0].request == {'repository': REPO, 'operationId': earlier, 'operation': 'verify'}
     assert result['ok'] is True and result['operationId'] == earlier.lower()
@@ -192,38 +205,33 @@ def test_a_missing_absolute_node_is_unavailable(config, child, broker, tmp_path)
 
 
 @pytest.mark.parametrize('node_path', [None, '', 'node'])
-def test_the_default_node_is_resolved_on_path_once_to_an_absolute_file(config, child, monkeypatch, node_path):
-    looked_up = []
-    monkeypatch.setattr(runner.shutil, 'which', lambda name: looked_up.append(name) or NODE)
-    values = {'identity': 'codex'} if node_path is None else {'identity': 'codex', 'node_path': node_path}
-    invoke('github_identity', {'repository': REPO}, config(values))
+def test_node_must_be_pinned_and_is_never_looked_up_on_path(config, child, broker, monkeypatch, node_path):
+    monkeypatch.setattr(shutil, 'which', lambda *_a, **_k: pytest.fail('PATH lookup'))
+    values = {'identity': 'codex', 'broker_dir': str(broker)}
+    if node_path is not None:
+        values['node_path'] = node_path
+    assert json.loads(invoke('github_identity', {'repository': REPO}, config(values))) == {'ok': False, 'error': 'invalid-settings'}
+    assert child.calls == []
+
+
+def test_the_shipped_broker_is_the_default(config, child):
+    invoke('github_identity', {'repository': REPO}, config({'identity': 'codex', 'node_path': NODE}))
     [call] = child.calls
-    assert looked_up == ['node']
     assert call.argv == [real(NODE), real(DEFAULT_BROKER_DIR / 'github-codex.mts')]
     assert call.timeout == runner.DEFAULT_TIMEOUT
     assert DEFAULT_BROKER_DIR.name == 'broker' and (DEFAULT_BROKER_DIR / 'github-codex.mts').is_file()
 
 
-def test_node_not_on_path_is_unavailable(config, child, broker, monkeypatch):
-    monkeypatch.setattr(runner.shutil, 'which', lambda name: None)
-    result = invoke('github_identity', {'repository': REPO}, config(settings(broker, node_path='node')))
-    assert json.loads(result) == {'ok': False, 'error': 'broker-unavailable'}
-
-
-def test_timeout_names_the_operation_for_a_later_verify(config, child, broker):
-    def expire(request):
-        raise subprocess.TimeoutExpired(['node'], 1)
-    child.answer = expire
+@pytest.mark.parametrize('error, cause', [
+    ('broker-timeout', None), ('broker-failed', None), ('broker-timeout', 'teardown-incomplete'),
+])
+def test_a_child_without_a_complete_receipt_names_the_operation_for_a_later_verify(config, child, broker, error, cause):
+    def fail(request):
+        raise runner.ChildFailed(error, cause)
+    child.answer = fail
     result = json.loads(invoke('github_run_cancel', {'repository': REPO, 'runId': 5}, config(settings(broker))))
-    assert result == {'ok': False, 'error': 'broker-timeout', 'operationId': child.calls[0].request['operationId']}
-
-
-def test_oversized_output_is_broker_failed(config, child, broker):
-    def flood(request):
-        raise runner.OutputTooLarge
-    child.answer = flood
-    result = json.loads(invoke('github_run_cancel', {'repository': REPO, 'runId': 5}, config(settings(broker))))
-    assert result == {'ok': False, 'error': 'broker-failed', 'operationId': child.calls[0].request['operationId']}
+    expected = {'ok': False, 'error': error, 'operationId': child.calls[0].request['operationId']}
+    assert result == ({**expected, 'cause': cause} if cause else expected)
 
 
 def test_identity_failures_carry_no_operation_id(config, child, broker):
@@ -245,19 +253,70 @@ OTHER_ID = str(uuid.uuid4())
 
 @pytest.mark.parametrize('code, stdout', [
     (1, b''), (1, b'not json'), (1, b'[1]'), (1, b'{"error":"x"}'), (1, b'{"ok":"yes"}'), (1, b'\xff\xfe'),
-    # Exit code and ok must agree.
-    (1, b'{"ok":true,"operationId":"%(id)s"}'), (0, b'{"ok":false,"error":"policy-disabled"}'), (2, b'{"ok":true,"operationId":"%(id)s"}'),
-    # Another operation's receipt, or a success without an operationId.
-    (0, b'{"ok":true,"operationId":"' + OTHER_ID.encode() + b'"}'), (1, b'{"ok":false,"error":"x","operationId":"' + OTHER_ID.encode() + b'"}'),
-    (0, b'{"ok":true}'), (0, b'{"ok":true,"operationId":["%(id)s"]}'),
-    # A failure without a code, or a public field that is no plain value.
-    (1, b'{"ok":false}'), (1, b'{"ok":false,"error":["x"]}'), (0, b'{"ok":true,"operationId":"%(id)s","branch":{"x":1}}'),
-    (0, b'{"ok":true,"operationId":"%(id)s","sha":null}'),
+    (0, b'{"ok":false,"error":"policy-disabled"}'),
+    # Another operation's failure, a failure without a code, or a code that is no string.
+    (1, b'{"ok":false,"error":"x","operationId":"' + OTHER_ID.encode() + b'"}'), (1, b'{"ok":false}'), (1, b'{"ok":false,"error":["x"]}'),
+    # A failure that names another runtime or repository.
+    (1, b'{"ok":false,"error":"x","runtime":"codex"}'), (1, b'{"ok":false,"error":"x","repository":"other/project"}'),
 ])
 def test_anything_but_a_consistent_receipt_is_broker_failed(config, child, broker, code, stdout):
-    child.answer = lambda request: (code, stdout.replace(b'%(id)s', request['operationId'].encode()))
+    child.answer = lambda request: (code, stdout)
     result = json.loads(invoke('github_run_rerun', {'repository': REPO, 'runId': 5}, config(settings(broker))))
     assert result == {'ok': False, 'error': 'broker-failed', 'operationId': child.calls[0].request['operationId']}
+
+
+MISSING = object()
+
+
+@pytest.mark.parametrize('code, change', [
+    # Exit code and ok must agree.
+    (1, {}), (2, {}),
+    # Another operation's receipt, or no operationId.
+    (0, {'operationId': OTHER_ID}), (0, {'operationId': MISSING}), (0, {'operationId': ['%(id)s']}),
+    # Another runtime or repository, or none named.
+    (0, {'runtime': 'codex'}), (0, {'runtime': MISSING}), (0, {'repository': 'other/project'}), (0, {'repository': MISSING}),
+    # Another operation or target than requested, or a value of another type.
+    (0, {'operation': 'run.cancel'}), (0, {'runId': 6}), (0, {'runId': '5'}), (0, {'runId': True}),
+    # A field every successful run.rerun names is missing, or the write is not verified.
+    (0, {'attempt': MISSING}), (0, {'bot': MISSING}), (0, {'status': 'known'}), (0, {'status': MISSING}),
+    # A public field that is no plain value.
+    (0, {'branch': {'x': 1}}), (0, {'sha': None}),
+])
+def test_an_incomplete_or_foreign_success_is_broker_failed(config, child, broker, code, change):
+    def answer(request):
+        body = success(request)
+        for key, value in change.items():
+            if value is MISSING:
+                del body[key]
+            else:
+                body[key] = [request['operationId']] if value == ['%(id)s'] else value
+        return code, json.dumps(body).encode()
+    child.answer = answer
+    result = json.loads(invoke('github_run_rerun', {'repository': REPO, 'runId': 5}, config(settings(broker))))
+    assert result == {'ok': False, 'error': 'broker-failed', 'operationId': child.calls[0].request['operationId']}
+
+
+@pytest.mark.parametrize('tool, args', [
+    ('github_identity', {}), ('github_verify', {'operationId': str(uuid.uuid4())}),
+    ('github_issue_create', {'title': 'T'}), ('github_issue_comment', {'issueNumber': 7, 'body': 'b'}),
+    ('github_issue_update', {'issueNumber': 7, 'state': 'closed'}), ('github_pr_create', {'head': 'feat/x', 'base': 'main', 'title': 'T'}),
+    ('github_pr_update', {'prNumber': 3, 'title': 'T'}), ('github_pr_comment', {'prNumber': 3, 'body': 'b'}),
+    ('github_pr_ready', {'prNumber': 3, 'sha': SHA}), ('github_pr_merge', {'prNumber': 3, 'sha': SHA}),
+    ('github_run_rerun', {'runId': 5}), ('github_run_cancel', {'runId': 5}),
+    ('github_branch_delete', {'branch': 'feat/x', 'sha': SHA, 'prNumber': 3}),
+])
+def test_each_operation_needs_its_own_success_fields(config, child, broker, tool, args):
+    args = {'repository': REPO, **args}
+    assert json.loads(invoke(tool, args, config(settings(broker)))) == success(child.calls[0].request)
+    operation = child.calls[0].request['operation']
+    for key in runner.SUCCESS_FIELDS[operation]:
+        def answer(request, key=key):
+            body = success(request)
+            del body[key]
+            return 0, json.dumps(body).encode()
+        child.answer = answer
+        result = json.loads(invoke(tool, args, config(settings(broker))))
+        assert result['error'] == 'broker-failed', key
 
 
 def test_only_public_fields_are_returned(config, child, broker):
@@ -294,3 +353,97 @@ def test_handler_never_raises(config):
 def test_handler_passes_arguments_through(config, child, broker):
     handle = handler('github_identity', config(settings(broker)))
     assert json.loads(handle({'repository': REPO}, session_id='s'))['ok'] is True
+
+
+@pytest.mark.parametrize('args', [
+    # 32 KiB and one byte of UTF-8 in 16385 characters: the schema's maxLength cannot see it.
+    {'issueNumber': 7, 'body': '\u00e9' * 16385},
+    {'issueNumber': 7, 'body': 'x' * 32769},
+    # A request over the broker's 64 KiB, and text that is no UTF-8.
+    {'issueNumber': 7, 'title': 'x' * 65536},
+    {'issueNumber': 7, 'title': '\ud800'},
+])
+def test_a_request_over_a_broker_byte_limit_is_refused_before_the_broker(config, child, broker, args):
+    result = invoke('github_issue_update', {'repository': REPO, **args}, config(settings(broker)))
+    assert json.loads(result) == {'ok': False, 'error': 'invalid-request'}
+    assert child.calls == []
+
+
+def test_the_request_is_sent_as_the_utf8_the_broker_measures(config, child, broker):
+    body = '\u00e9' * 16384
+    invoke('github_issue_comment', {'repository': REPO, 'issueNumber': 7, 'body': body}, config(settings(broker)))
+    [call] = child.calls
+    assert len(body.encode('utf-8')) == runner.MAX_BODY_BYTES
+    assert call.data == json.dumps(call.request, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+
+@pytest.mark.parametrize('path, root, windows, expected', [
+    ('/work/repo', '/work', False, True), ('/work', '/work', False, True), ('/work/', '/work', False, True),
+    ('/workshop/repo', '/work', False, False), ('/work/../etc', '/work', False, False), ('/Work/repo', '/work', False, False),
+    ('/any', '/', False, True),
+    ('C:\\Work\\Repo', 'c:/work', True, True), ('c:\\work', 'C:\\WORK\\', True, True), ('C:\\', 'C:\\', True, True),
+    ('C:\\workshop', 'C:\\work', True, False), ('D:\\work', 'C:\\work', True, False), ('C:\\work\\..\\x', 'C:\\work', True, False),
+])
+def test_inside_compares_normalized_paths_case_insensitively_on_windows(path, root, windows, expected):
+    assert runner.inside(path, root, windows) is expected
+
+
+@pytest.mark.parametrize('roots', [['relative'], ['//server/share'], '/work', [5], {'/work': 1}])
+def test_invalid_checkout_roots_are_refused(config, child, broker, roots):
+    result = invoke('github_identity', {'repository': REPO}, config(settings(broker, checkout_roots=roots)))
+    assert json.loads(result) == {'ok': False, 'error': 'invalid-settings'}
+    assert child.calls == []
+
+
+@pytest.fixture
+def roots(tmp_path):
+    for name in ('root', 'root/work', 'other', 'outside'):
+        (tmp_path / name).mkdir()
+    return SimpleNamespace(root=tmp_path / 'root', other=tmp_path / 'other', outside=tmp_path / 'outside')
+
+
+def push(config, broker, checkout, roots):
+    args = {'repository': REPO, 'checkout': str(checkout), 'branch': 'feat/x', 'sha': SHA}
+    return json.loads(invoke('github_branch_push', args, config(settings(broker, checkout_roots=roots))))
+
+
+@pytest.mark.parametrize('configured', [None, []])
+def test_without_checkout_roots_any_local_checkout_counts(config, child, broker, roots, configured):
+    assert push(config, broker, roots.outside, configured)['ok'] is True
+
+
+def test_a_checkout_inside_a_root_runs_there(config, child, broker, roots):
+    assert push(config, broker, roots.root / 'work', [str(roots.other), str(roots.root)])['ok'] is True
+    assert child.calls[0].cwd == real(roots.root / 'work')
+
+
+def test_a_checkout_outside_the_roots_is_refused_before_any_filesystem_access(config, child, broker, roots, monkeypatch):
+    def resolve(*_args, **_kwargs):
+        raise AssertionError('filesystem access')
+    monkeypatch.setattr(os.path, 'realpath', resolve)
+    for checkout in (roots.outside, roots.root / '..' / 'outside'):
+        assert push(config, broker, checkout, [str(roots.root)])['error'] == 'invalid-request'
+    assert child.calls == []
+
+
+def test_a_checkout_that_resolves_outside_the_roots_is_refused(config, child, broker, roots, monkeypatch):
+    """A link or junction under a root that leads elsewhere: the resolved path decides."""
+    original = os.path.realpath
+    link = str(roots.root / 'work')
+    monkeypatch.setattr(os.path, 'realpath', lambda path, **kwargs: original(roots.outside if path == link else path, **kwargs))
+    assert push(config, broker, link, [str(roots.root)])['error'] == 'invalid-request'
+    assert child.calls == []
+
+
+def test_a_root_that_does_not_resolve_admits_nothing(config, child, broker, roots, monkeypatch):
+    """The checkout lies inside the root's string, but the root itself cannot be resolved."""
+    original, root = os.path.realpath, str(roots.root)
+
+    def realpath(path, **kwargs):
+        if path == root:
+            raise OSError('gone')
+        return original(path, **kwargs)
+    monkeypatch.setattr(os.path, 'realpath', realpath)
+    assert push(config, broker, roots.root / 'work', [root])['error'] == 'invalid-request'
+    assert push(config, broker, roots.root / 'work', [root, str(roots.root / 'work')])['ok'] is True
+    assert len(child.calls) == 1

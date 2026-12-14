@@ -31,9 +31,9 @@ config_schema:
     description: The broker identity (GitHub App) this profile acts as. none refuses every call.
   node_path:
     type: str
-    default: node
+    default: ""
     label: Node.js executable
-    description: Absolute path of Node.js ^22.18 or >=23.6 that runs the broker. The default node is looked up on PATH once per call and run by its absolute path; any other relative value is refused.
+    description: Required. Absolute local path of Node.js ^22.18 or >=23.6 that runs the broker, pinned by the operator. Node is never looked up on PATH; an empty, relative, UNC or device path is refused (invalid-settings) without starting anything.
   broker_dir:
     type: str
     default: ""
@@ -44,3 +44,8 @@ config_schema:
     default: 300
     label: Timeout (seconds)
     description: Upper bound for one broker call, 1 to 3600.
+  checkout_roots:
+    type: list
+    default: []
+    label: Allowed checkout roots
+    description: Optional absolute local directories. When set, github_branch_push accepts only a checkout inside one of them, judged from the path string before any filesystem access and again after resolving links (case-insensitive on Windows). Empty allows any local absolute checkout.
