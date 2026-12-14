@@ -44,7 +44,7 @@ Every tool takes `repository` (`owner/name`). Write tools get a fresh UUID v4
 | `github_issue_create` | `issue.create` | required `title`; optional `body`, `labels` |
 | `github_issue_comment` | `issue.comment` | required `issueNumber`, `body` |
 | `github_issue_update` | `issue.update` | required `issueNumber`; at least one of `title`, `body`, `state`, `stateReason` |
-| `github_branch_push` | `branch.push` | required `checkout` (absolute local path of the clone; no UNC or device path), `branch`, `sha` |
+| `github_branch_push` | `branch.push` | required `checkout` (absolute local path of the clone; no UNC or device path; inside `checkout_roots` when set), `branch`, `sha` |
 | `github_pr_create` | `pr.create` | required `head`, `base`, `title`; optional `body`, `draft`, `labels` |
 | `github_pr_update` | `pr.update` | required `prNumber`; at least one of `title`, `body`, `state`, `base` |
 | `github_pr_comment` | `pr.comment` | required `prNumber`, `body` |
@@ -60,13 +60,23 @@ or a failure `{"ok":false,"error":"<code>"}` with fixed codes. The plugin passes
 only the documented receipt fields (`ok`, `error`, `reason`, `cause`, `operationId`,
 `runtime`, `repository`, `operation`, `name`, `email`, `issueNumber`, `branch`, `sha`,
 `prNumber`, `targetId`, `runId`, `attempt`, `mergeSha`, `result`, `status`,
-`attribution`, `bot`), never the broker's stderr, and accepts a receipt only when it is
-one JSON object of at most 64 KiB whose `ok` agrees with the exit code (0 exactly when
-`ok`) and whose `operationId` is the request's. The plugin adds
-its own codes: `identity-not-configured` (the profile has no identity; the broker
-is not started), `invalid-request`, `invalid-settings`, `broker-unavailable`,
-`broker-timeout` (with the `operationId`, to verify later; the broker and every
-process it started are stopped), `broker-failed` and `plugin-error`.
+`attribution`, `bot`), never the broker's stderr. It accepts a receipt only when the
+broker's stdout reached a clean end of file within the timeout, the broker then
+exited, and stdout is one JSON object of at most 64 KiB whose `ok` agrees with the
+exit code (0 exactly when `ok`), whose `operationId` and `runtime` are the request's
+and the profile's, whose `repository`, `operation` and targets (`branch`, `sha`,
+`prNumber`, `runId`, `issueNumber`) repeat the request's where it names them, and
+which, on success, is `verified` and names every field its operation's receipt
+has. The plugin adds its own codes: `identity-not-configured` (the profile has no
+identity; the broker is not started), `invalid-request` (also a request over the
+broker's 64 KiB or a body over 32 KiB of UTF-8, refused before the broker starts),
+`invalid-settings`, `broker-unavailable`, `broker-timeout` (with the `operationId`,
+to verify later; the broker and every process it started are stopped, and a
+descendant that keeps stdout open past the timeout counts as a timeout),
+`broker-failed` (also oversized output or a read error) and `plugin-error`. When the
+process tree could not be confirmed stopped (taskkill failed, or the child or a
+process holding its stdout outlived a bounded wait) the error adds
+`"cause":"teardown-incomplete"`.
 
 To commit as the bot, call `github_identity` and commit with
 `git -c user.name=<name> -c user.email=<email> commit`; `branch.push` refuses
@@ -206,10 +216,20 @@ plugins:
     github-broker:
       settings:
         identity: claude        # claude, codex, qwen or none
-        node_path: node         # optional: absolute Node path; node is looked up on PATH
+        node_path: /usr/local/bin/node  # required: absolute Node path (Windows: C:\Program Files\nodejs\node.exe)
         broker_dir: ""          # optional: absolute path; empty uses the shipped broker/
         timeout_seconds: 300    # optional: 1 to 3600
+        checkout_roots: []      # optional: absolute directories that must hold every push checkout
 ```
+
+`node_path` is required: pin the Node.js the broker runs with (`command -v node`,
+on Windows `where.exe node`, once, while setting up). The plugin never looks Node up
+on `PATH`; a missing or relative value fails with `invalid-settings` and starts
+nothing. Set `checkout_roots` to the directories where the agent's clones live to
+keep `github_branch_push` from reading any other directory: the checkout string
+must lie inside a root before any filesystem call, and its resolved path (links
+and junctions followed) inside a resolved root afterwards, compared
+case-insensitively on Windows.
 
 Two profiles with the same identity act as the same bot.
 
@@ -241,8 +261,11 @@ returns the bot's name and email; then try a harmless write such as
   process that reads the key. The broker needs no variable: it takes its home from the
   OS account, git from fixed paths, and builds every git child's environment itself.
 - The broker runs in its own process group (Windows: process group, stopped with
-  `taskkill /T /F`); on a timeout or an oversized answer the plugin stops it and
-  every process it started.
+  `taskkill /T /F`, whose exit status is checked; on failure the plugin kills the
+  direct child and reports `teardown-incomplete`); on a timeout or an oversized
+  answer the plugin stops it and every process it started. On Windows `taskkill /T`
+  cannot reach a descendant whose parent already exited; such a process is reported,
+  never waited for without bound, and its output is never parsed.
 
 ## Development
 

@@ -1,15 +1,17 @@
 """Run one broker operation as this profile's identity and return the broker's receipt."""
 import json
+import ntpath
 import os
+import posixpath
 import re
-import shutil
 import signal
 import subprocess
 import threading
+import time
 import uuid
 from pathlib import Path
 
-from .schemas import TOOLS
+from .schemas import MAX_BODY_BYTES, TOOLS
 
 IDENTITIES = ('claude', 'codex', 'qwen')
 DEFAULT_BROKER_DIR = Path(__file__).resolve().parent.parent / 'broker'
@@ -22,6 +24,10 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 SIGKILL = getattr(signal, 'SIGKILL', 9)
 # One receipt is one short JSON line; anything longer is not a receipt.
 MAX_OUTPUT = 65536
+# The broker refuses a request over 64 KiB of UTF-8; the plugin refuses it before starting Node.
+MAX_REQUEST = 65536
+# Seconds the teardown waits for the killed child and for the reader to see the pipe close.
+GRACE = 5
 # Two leading separators name a UNC share or a device (\\server\share, \\?\, \\.\, //server):
 # refused before any filesystem call could reach the network.
 UNC = re.compile(r'^[\\/]{2}')
@@ -32,10 +38,33 @@ PUBLIC_FIELDS = (
     'issueNumber', 'branch', 'sha', 'prNumber', 'targetId', 'runId', 'attempt', 'mergeSha', 'result',
     'status', 'attribution', 'bot',
 )
+# Receipt fields that, when present, must repeat the request's value.
+ECHOED = ('repository', 'operation', 'branch', 'sha', 'prNumber', 'runId', 'issueNumber')
+# What a successful receipt of each operation names besides ok, operationId, runtime and repository
+# (broker.mts: done() with the handler's ids; identity its commit identity).
+VERIFIED = ('status', 'attribution', 'bot')
+ISSUE = (*VERIFIED, 'issueNumber', 'targetId')
+PULL = (*VERIFIED, 'operation', 'prNumber', 'targetId')
+RUN = (*VERIFIED, 'operation', 'runId', 'attempt')
+SUCCESS_FIELDS = {
+    'identity': ('operation', 'name', 'email', 'bot'),
+    # verify names the earlier write's targets, which the request does not tell.
+    'verify': VERIFIED,
+    'issue.create': ISSUE, 'issue.comment': ISSUE, 'issue.update': ISSUE,
+    'branch.push': (*VERIFIED, 'operation', 'branch', 'sha'),
+    'pr.create': PULL, 'pr.update': PULL, 'pr.comment': PULL, 'pr.merge': PULL,
+    'pr.ready': (*PULL, 'sha'),
+    'run.rerun': RUN, 'run.cancel': RUN,
+    'branch.delete': (*VERIFIED, 'operation', 'branch', 'sha', 'prNumber', 'result'),
+}
 
 
-class OutputTooLarge(Exception):
-    """The child wrote more than MAX_OUTPUT bytes to stdout."""
+class ChildFailed(Exception):
+    """The child gave no complete receipt. `error` is the plugin's code; `cause` names an incomplete teardown."""
+
+    def __init__(self, error: str, cause=None):
+        super().__init__(error)
+        self.error, self.cause = error, cause
 
 
 def refusal(error: str, **extra) -> str:
@@ -50,14 +79,19 @@ def local_absolute(value, windows: bool = WINDOWS) -> bool:
     return bool(WINDOWS_ABSOLUTE.match(value)) if windows else value.startswith('/')
 
 
-def local_path(value, kind: str):
-    """The real path of a local absolute directory or file (kind 'dir' or 'file'), or None.
+def inside(path: str, root: str, windows: bool = WINDOWS) -> bool:
+    """`path` is `root` or below it, compared as strings; case-insensitively on Windows."""
+    module = ntpath if windows else posixpath
+    path, root = (module.normcase(module.normpath(value)) for value in (path, root))
+    return path == root or path.startswith(root.rstrip(module.sep) + module.sep)
 
-    The string is checked before any filesystem access, and the resolved path again, so a link
-    that leads to a share is refused as well.
+
+def local_path(value, kind: str):
+    """The real path of a directory or file (kind 'dir' or 'file'), or None.
+
+    Every caller has checked `value` with local_absolute before this first filesystem access;
+    the resolved path is checked again, so a link that leads to a share is refused as well.
     """
-    if not local_absolute(value):
-        return None
     try:
         real = os.path.realpath(value, strict=True)
     except (OSError, ValueError):
@@ -67,23 +101,36 @@ def local_path(value, kind: str):
     return Path(real)
 
 
-DEFAULT_NODE = (None, '', 'node')
+def checkout_path(value, roots: list):
+    """The real checkout directory, inside one of `roots` when roots are configured, or None.
 
-
-def resolve_node(value):
-    """The absolute Node executable: the setting's absolute path, or `node` looked up on PATH once here."""
-    if value in DEFAULT_NODE:
-        value = shutil.which('node')
-    return local_path(value, 'file')
+    Without roots any local absolute directory counts. With roots the string must lie inside one
+    before any filesystem access, and the resolved path inside a resolved root after it.
+    """
+    if not local_absolute(value) or roots and not any(inside(value, root) for root in roots):
+        return None
+    real = local_path(value, 'dir')
+    if real is None or not roots:
+        return real
+    real_roots = (local_path(root, 'dir') for root in roots)
+    return real if any(root and inside(str(real), str(root)) for root in real_roots) else None
 
 
 def settings(get_config) -> tuple:
-    """(identity, node setting, broker directory setting, timeout) from this profile's plugin settings."""
+    """(identity, node, broker directory, timeout, checkout roots) from this profile's plugin settings."""
     identity = get_config('identity', 'none')
-    node = get_config('node_path', 'node')
+    node = get_config('node_path', '')
     broker_dir = get_config('broker_dir', '') or str(DEFAULT_BROKER_DIR)
     timeout = get_config('timeout_seconds', DEFAULT_TIMEOUT)
-    return identity, node, broker_dir, timeout
+    roots = get_config('checkout_roots', None) or []
+    return identity, node, broker_dir, timeout, roots
+
+
+def valid_settings(node, broker_dir, timeout, roots) -> bool:
+    """Every path setting is an absolute local path, judged from the string alone; the timeout 1 to 3600."""
+    return (isinstance(timeout, int) and not isinstance(timeout, bool) and 1 <= timeout <= 3600
+            and local_absolute(node) and local_absolute(broker_dir)
+            and isinstance(roots, list) and all(local_absolute(root) for root in roots))
 
 
 def child_env(windows: bool = WINDOWS) -> dict:
@@ -106,86 +153,133 @@ def build_request(operation: str, args: dict) -> dict:
     return {**fields, 'operation': operation}
 
 
-def kill_tree(process, windows: bool = WINDOWS) -> None:
-    """Stops the child and every process it started: its process group, on Windows its process tree."""
+def encode_request(request: dict):
+    """The request as the broker measures it (UTF-8 JSON), or None when it exceeds a broker limit."""
+    try:
+        data = json.dumps(request, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    except UnicodeEncodeError:
+        return None  # A lone surrogate is no UTF-8 text.
+    body = request.get('body')
+    if len(data) > MAX_REQUEST or isinstance(body, str) and len(body.encode('utf-8')) > MAX_BODY_BYTES:
+        return None
+    return data
+
+
+def kill_tree(process, windows: bool = WINDOWS) -> bool:
+    """Stops the child and every process it started: its process group, on Windows its process tree.
+
+    True when the tree was stopped. When taskkill or killpg fails, only the direct child is
+    killed and the answer is False.
+    """
     try:
         if windows:
-            subprocess.run([TASKKILL, '/T', '/F', '/PID', str(process.pid)], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+            stopped = subprocess.run([TASKKILL, '/T', '/F', '/PID', str(process.pid)], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+                                     check=False).returncode == 0
         else:
             os.killpg(process.pid, SIGKILL)
+            stopped = True
+    except ProcessLookupError:
+        stopped = True  # The group has no process left.
     except (OSError, subprocess.SubprocessError):
-        pass  # Already gone, or taskkill unavailable: the direct child is still killed below.
-    process.kill()
+        stopped = False
+    if not stopped:
+        process.kill()
+    return stopped
+
+
+def read_to_eof(stream, outcome: list) -> None:
+    """Reads `stream` and closes it; appends its bytes on a clean EOF, else 'overflow' or 'read-error'."""
+    chunks, size = [], 0
+    try:
+        with stream:
+            while chunk := stream.read1(4096):
+                size += len(chunk)
+                if size > MAX_OUTPUT:
+                    outcome.append('overflow')
+                    return
+                chunks.append(chunk)
+    except (OSError, ValueError):
+        outcome.append('read-error')
+        return
+    outcome.append(b''.join(chunks))
+
+
+def write_request(stream, data: bytes) -> None:
+    try:
+        with stream:
+            stream.write(data)
+    except OSError:
+        pass  # The child exited without reading its request; its exit code tells.
+
+
+def stop(process, reader, error: str, windows: bool) -> ChildFailed:
+    """Stops the process tree and waits a bounded time for the child and the reader to end."""
+    complete = kill_tree(process, windows)
+    try:
+        process.wait(timeout=GRACE)
+    except subprocess.TimeoutExpired:
+        complete = False
+    # The reader closes stdout when it ends. A process that left the tree and still holds the
+    # pipe keeps that daemon thread blocked: the pipe is then reported, never parsed.
+    reader.join(GRACE)
+    return ChildFailed(error, None if complete and not reader.is_alive() else 'teardown-incomplete')
 
 
 def run_child(argv: list, data: bytes, cwd: str, timeout: int, windows: bool = WINDOWS) -> tuple:
     """(exit code, stdout) of the broker child, in its own process group, stderr discarded.
 
-    Raises TimeoutExpired or OutputTooLarge after stopping the whole process tree.
+    stdout counts only when its reader reached a clean EOF within the deadline and the child
+    then exited within it. Otherwise the whole process tree is stopped and ChildFailed raised:
+    broker-timeout past the deadline (a descendant that holds the pipe open included),
+    broker-failed for oversized output or a read error.
     """
     group = {'creationflags': CREATE_NEW_PROCESS_GROUP} if windows else {'start_new_session': True}
     # List argv, no shell: the same call on Windows and POSIX. The broker refuses any argument.
     process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                cwd=cwd, env=child_env(windows), **group)
-    chunks, oversized = [], threading.Event()
-
-    def read() -> None:
-        size = 0
-        with process.stdout:
-            while chunk := process.stdout.read1(4096):
-                size += len(chunk)
-                if size > MAX_OUTPUT:
-                    oversized.set()
-                    kill_tree(process, windows)
-                    return
-                chunks.append(chunk)
-
-    def write() -> None:
-        try:
-            with process.stdin:
-                process.stdin.write(data)
-        except OSError:
-            pass  # The child exited without reading its request; its exit code tells.
-    threads = [threading.Thread(target=read, daemon=True), threading.Thread(target=write, daemon=True)]
-    for thread in threads:
-        thread.start()
+    deadline = time.monotonic() + timeout
+    outcome = []
+    reader = threading.Thread(target=read_to_eof, args=(process.stdout, outcome), daemon=True)
+    reader.start()
+    threading.Thread(target=write_request, args=(process.stdin, data), daemon=True).start()
+    reader.join(timeout)
+    if not outcome:
+        raise stop(process, reader, 'broker-timeout', windows)
+    if not isinstance(outcome[0], bytes):
+        raise stop(process, reader, 'broker-failed', windows)
     try:
-        code = process.wait(timeout=timeout)
+        code = process.wait(timeout=max(0.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
-        kill_tree(process, windows)
-        process.wait()
-        raise
-    finally:
-        # A process that kept the pipe open after the child exited cannot hold the call.
-        threads[0].join(timeout=5)
-    if oversized.is_set():
-        raise OutputTooLarge
-    return code, b''.join(chunks)
+        raise stop(process, reader, 'broker-timeout', windows) from None
+    return code, outcome[0]
 
 
 def prepare(tool: str, args, get_config):
-    """(argv, working directory, request, timeout) of a valid call, or the plugin's refusal as a string."""
-    identity, node_setting, broker_setting, timeout = settings(get_config)
+    """(argv, working directory, identity, request, its bytes, timeout) of a valid call, or the plugin's refusal."""
+    identity, node_setting, broker_setting, timeout, roots = settings(get_config)
     if identity not in IDENTITIES:
         return refusal('identity-not-configured')
     operation, required, optional, _description = TOOLS[tool]
     allowed = {'repository', *required, *optional}
     if not isinstance(args, dict) or not allowed.issuperset(args) or not all(key in args for key in ('repository', *required)):
         return refusal('invalid-request')
-    if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 3600:
+    # Every path setting is absolute, resolved before any working directory applies; Node is
+    # never looked up on PATH.
+    if not valid_settings(node_setting, broker_setting, timeout, roots):
         return refusal('invalid-settings')
-    # Both settings must be absolute local paths, resolved before any working directory applies.
-    if not local_absolute(broker_setting) or (node_setting not in DEFAULT_NODE and not local_absolute(node_setting)):
-        return refusal('invalid-settings')
-    checkout = local_path(args['checkout'], 'dir') if 'checkout' in allowed else None
+    request = build_request(operation, args)
+    data = encode_request(request)
+    if data is None:
+        return refusal('invalid-request')
+    checkout = checkout_path(args['checkout'], roots) if 'checkout' in allowed else None
     if 'checkout' in allowed and checkout is None:
         return refusal('invalid-request')
-    broker_dir, node = local_path(broker_setting, 'dir'), resolve_node(node_setting)
+    broker_dir, node = local_path(broker_setting, 'dir'), local_path(node_setting, 'file')
     script = broker_dir and local_path(str(broker_dir / f'github-{identity}.mts'), 'file')
     if not script or not node:
         return refusal('broker-unavailable')
-    return [str(node), str(script)], str(checkout or broker_dir), build_request(operation, args), timeout
+    return [str(node), str(script)], str(checkout or broker_dir), identity, request, data, timeout
 
 
 def invoke(tool: str, args, get_config) -> str:
@@ -193,28 +287,31 @@ def invoke(tool: str, args, get_config) -> str:
     prepared = prepare(tool, args, get_config)
     if isinstance(prepared, str):
         return prepared
-    argv, cwd, request, timeout = prepared
-    # The broker reports the operationId in lowercase.
-    operation_id = str(request['operationId']).lower()
-    ids = {'operationId': operation_id} if request['operation'] != 'identity' else {}
+    argv, cwd, identity, request, data, timeout = prepared
+    ids = {'operationId': request['operationId'].lower()} if request['operation'] != 'identity' else {}
     try:
-        code, stdout = run_child(argv, json.dumps(request).encode('utf-8'), cwd, timeout)
-    except subprocess.TimeoutExpired:
-        return refusal('broker-timeout', **ids)
-    except OutputTooLarge:
-        return refusal('broker-failed', **ids)
+        code, stdout = run_child(argv, data, cwd, timeout)
+    except ChildFailed as failed:
+        return refusal(failed.error, **ids, **({'cause': failed.cause} if failed.cause else {}))
     except OSError:
         return refusal('broker-unavailable')
-    public = receipt(stdout, code, operation_id)
+    public = receipt(stdout, code, request, identity)
     return refusal('broker-failed', **ids) if public is None else json.dumps(public, separators=(',', ':'), ensure_ascii=False)
 
 
-def receipt(stdout: bytes, code: int, operation_id: str):
+def same(left, right) -> bool:
+    """Equal values of one type: a receipt's true is no request's 1."""
+    return type(left) is type(right) and left == right
+
+
+def receipt(stdout: bytes, code: int, request: dict, runtime: str):
     """The broker's receipt reduced to its public fields, or None when it is no consistent receipt.
 
     A receipt is one JSON object whose `ok` agrees with the exit code (0 exactly when ok), whose
-    `operationId`, when present, is this request's, which names an operationId whenever ok, which
-    names an error code whenever not ok, and whose public fields are plain values.
+    `operationId` is this request's (the broker reports it in lowercase) and required whenever ok,
+    whose `runtime` is this profile's identity, whose repository, operation and targets repeat the
+    request's where it names them, which names an error code whenever not ok, every field a
+    success of its operation names whenever ok, and whose public fields are plain values.
     """
     try:
         parsed = json.loads(stdout.decode('utf-8'))
@@ -224,10 +321,14 @@ def receipt(stdout: bytes, code: int, operation_id: str):
         return None
     ok = parsed['ok']
     public = {key: parsed[key] for key in PUBLIC_FIELDS if key in parsed}
-    consistent = (parsed.get('operationId', None if ok else operation_id) == operation_id
-                  and (ok or isinstance(parsed.get('error'), str))
-                  and all(isinstance(value, (str, int, bool)) for value in public.values()))
-    return public if consistent else None
+    required = ('operationId', 'runtime', 'repository', *SUCCESS_FIELDS[request['operation']]) if ok else ('error',)
+    if not all(key in public for key in required) or not all(isinstance(value, (str, int, bool)) for value in public.values()):
+        return None
+    expected = {**request, 'operationId': request['operationId'].lower(), 'runtime': runtime}
+    if not all(same(public[key], expected[key]) for key in ('operationId', 'runtime', *ECHOED) if key in public and key in expected):
+        return None
+    settled = public.get('status', 'verified') == 'verified' if ok else isinstance(public['error'], str)
+    return public if settled else None
 
 
 def handler(tool: str, get_config):
