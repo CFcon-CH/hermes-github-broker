@@ -447,3 +447,68 @@ def test_a_root_that_does_not_resolve_admits_nothing(config, child, broker, root
     assert push(config, broker, roots.root / 'work', [root])['error'] == 'invalid-request'
     assert push(config, broker, roots.root / 'work', [root, str(roots.root / 'work')])['ok'] is True
     assert len(child.calls) == 1
+
+
+def test_an_integral_number_is_sent_as_an_integer_and_its_echo_accepted(config, child, broker):
+    """JSON 7.0 is the number 7: the broker echoes 7, which the receipt check takes as the request's."""
+    args = {'repository': REPO, 'issueNumber': 7.0, 'body': 'b'}
+    result = json.loads(invoke('github_issue_comment', args, config(settings(broker))))
+    assert result['ok'] is True and result['issueNumber'] == 7 and type(result['issueNumber']) is int
+    [call] = child.calls
+    assert b'"issueNumber":7,' in call.data
+
+
+@pytest.mark.parametrize('value', [True, 7.5, '7', 0, -1, 0.0, 2**53, float(2**53), float('inf'), float('nan'), None, [7]])
+@pytest.mark.parametrize('tool, key', [('github_issue_comment', 'issueNumber'), ('github_pr_comment', 'prNumber'),
+                                       ('github_run_cancel', 'runId')])
+def test_a_number_that_is_no_positive_safe_integer_is_refused_before_the_broker(config, child, broker, tool, key, value):
+    args = {'repository': REPO, key: value, **({'body': 'b'} if key != 'runId' else {})}
+    assert json.loads(invoke(tool, args, config(settings(broker)))) == {'ok': False, 'error': 'invalid-request'}
+    assert child.calls == []
+
+
+@pytest.mark.parametrize('configured', [False, True])
+def test_a_checkout_with_a_parent_component_is_refused_before_any_filesystem_access(
+        config, child, broker, roots, no_filesystem, configured):
+    root = str(roots.root)
+    checkouts = [roots.root / 'work' / '..' / 'work', root + '/work/../work', root + '\\work\\..\\work', root + '/..',
+                 root + '\\..']
+    for checkout in checkouts:
+        assert push(config, broker, checkout, [root] if configured else [])['error'] == 'invalid-request', checkout
+    assert child.calls == []
+
+
+def test_two_dots_inside_a_name_are_no_parent_component(config, child, broker, roots):
+    (roots.root / 'a..b').mkdir()
+    assert push(config, broker, roots.root / 'a..b', [str(roots.root)])['ok'] is True
+
+
+@pytest.mark.parametrize('field, value', [
+    ('attempt', 0), ('attempt', 2.0), ('attempt', '1'), ('attempt', True), ('attempt', 2**53), ('targetId', -1),
+    ('result', 'gone'), ('reason', 'head-moved '), ('cause', 'Network'), ('cause', 1),
+])
+def test_a_receipt_field_outside_its_type_or_the_brokers_codes_is_broker_failed(config, child, broker, field, value):
+    def answer(request):
+        return 0, json.dumps({**success(request), field: value}).encode()
+    child.answer = answer
+    result = json.loads(invoke('github_run_rerun', {'repository': REPO, 'runId': 5}, config(settings(broker))))
+    assert result == {'ok': False, 'error': 'broker-failed', 'operationId': child.calls[0].request['operationId']}
+
+
+@pytest.mark.parametrize('extra', [
+    {'reason': 'checks-not-green'}, {'cause': 'receipt-write'}, {'cause': 'http-5xx'}, {'cause': 'head-moved'},
+    {'cause': 'transport-failed'},
+])
+def test_a_failure_with_the_brokers_fixed_codes_is_passed_on(config, child, broker, extra):
+    def answer(request):
+        return 1, json.dumps({'ok': False, 'error': 'outcome-unknown', 'operationId': request['operationId'], **extra}).encode()
+    child.answer = answer
+    result = json.loads(invoke('github_run_rerun', {'repository': REPO, 'runId': 5}, config(settings(broker))))
+    assert result == {'ok': False, 'error': 'outcome-unknown', 'operationId': child.calls[0].request['operationId'], **extra}
+
+
+def test_the_receipt_codes_are_the_shipped_brokers():
+    """broker/contract.test.mts holds receipt-codes.json equal to the broker's own lists."""
+    assert runner.CODE_FIELDS['result'] == {'deleted', 'absent'}
+    assert {'head-moved', 'checks-not-green'} <= runner.CODE_FIELDS['reason'] < runner.CODE_FIELDS['cause']
+    assert {'receipt-write', 'other', 'outcome-unknown'} <= runner.CODE_FIELDS['cause']

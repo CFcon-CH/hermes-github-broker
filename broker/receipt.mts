@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { exact, fail, GITHUB_OPERATIONS, ISSUE_OPERATIONS, matches, nodeId, object, oneOf, positive, payload, refName, SHA } from './contract.mts';
+import { DELETE_RESULTS, exact, fail, GITHUB_OPERATIONS, ISSUE_OPERATIONS, matches, nodeId, object, oneOf, positive, payload, refName, SHA } from './contract.mts';
 import type { Operation, Request, Runtime } from './contract.mts';
 import { protectedDirectory, readProtectedSync } from './key-access.mts';
 import { checkWindowsAccess } from './windows-access.mts';
@@ -10,7 +10,7 @@ import { utcSecond } from './transport.mts';
 // operation, with its kind and public targets (a merge adds the merge commit
 // `mergeSha` when GitHub answered; a branch deletion its `result`; Ready its checked acknowledgment). Neither holds a body or token.
 export type Receipt = {version:1|2; kind?:'push'|'pull'|'run'|'branch'; digest:string; operation:Operation; status:'pending'|'known'|'verified'; fieldHashes:Record<string,string>; issueNumber?:number; targetId?:number;
-  branch?:string; sha?:string; prNumber?:number; runId?:number; attempt?:number; admittedAt?:number; mergeSha?:string; result?:'deleted'|'absent';
+  branch?:string; sha?:string; prNumber?:number; runId?:number; attempt?:number; admittedAt?:number; mergeSha?:string; result?:typeof DELETE_RESULTS[number];
   base?:string; nodeId?:string; runCreatedAt?:string; readyConfirmed?:true};
 const KIND:Record<string,Receipt['kind']>={'branch.push':'push','pr.create':'pull','pr.update':'pull','pr.comment':'pull','run.rerun':'run','run.cancel':'run','pr.merge':'pull','branch.delete':'branch','pr.ready':'pull'};
 const hash = (value:unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -74,7 +74,7 @@ export class ReceiptStore {
         exact(r,[...common,...(r.operation==='pr.ready' ? ['base','nodeId','runCreatedAt','readyConfirmed'] : ['runId','attempt','admittedAt','mergeSha','result'])]);
         if (r.version!==2 || !oneOf(r.operation,GITHUB_OPERATIONS) || r.kind!==KIND[r.operation]) fail('receipt-invalid');
         if (r.branch!==undefined && !refName(r.branch) || [r.sha,r.mergeSha].some(v=>v!==undefined && !matches(v,SHA)) || [r.prNumber,r.runId,r.attempt,r.admittedAt].some(v=>v!==undefined && !positive(v))
-          || r.result!==undefined && (r.kind!=='branch' || r.result!=='deleted' && r.result!=='absent')) fail('receipt-invalid');
+          || r.result!==undefined && (r.kind!=='branch' || !oneOf(r.result,DELETE_RESULTS))) fail('receipt-invalid');
         if (r.operation==='pr.ready' && (!readyTargets(r as Receipt) || r.runCreatedAt!==undefined && !utcSecond(r.runCreatedAt)
           || (r.status==='pending' ? r.readyConfirmed!==undefined : r.readyConfirmed!==true))) fail('receipt-invalid');
       }

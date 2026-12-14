@@ -44,7 +44,7 @@ Every tool takes `repository` (`owner/name`). Write tools get a fresh UUID v4
 | `github_issue_create` | `issue.create` | required `title`; optional `body`, `labels` |
 | `github_issue_comment` | `issue.comment` | required `issueNumber`, `body` |
 | `github_issue_update` | `issue.update` | required `issueNumber`; at least one of `title`, `body`, `state`, `stateReason` |
-| `github_branch_push` | `branch.push` | required `checkout` (absolute local path of the clone; no UNC or device path; inside `checkout_roots` when set), `branch`, `sha` |
+| `github_branch_push` | `branch.push` | required `checkout` (absolute local path of the clone; no UNC or device path, no `..` component; inside `checkout_roots` when set), `branch`, `sha` |
 | `github_pr_create` | `pr.create` | required `head`, `base`, `title`; optional `body`, `draft`, `labels` |
 | `github_pr_update` | `pr.update` | required `prNumber`; at least one of `title`, `body`, `state`, `base` |
 | `github_pr_comment` | `pr.comment` | required `prNumber`, `body` |
@@ -67,7 +67,10 @@ exit code (0 exactly when `ok`), whose `operationId` and `runtime` are the reque
 and the profile's, whose `repository`, `operation` and targets (`branch`, `sha`,
 `prNumber`, `runId`, `issueNumber`) repeat the request's where it names them, and
 which, on success, is `verified` and names every field its operation's receipt
-has. The plugin adds its own codes: `identity-not-configured` (the profile has no
+has; numbers (`issueNumber`, `prNumber`, `runId`, `targetId`, `attempt`) must be
+positive safe integers and `reason`, `cause` and `result` one of the broker's fixed
+codes ([broker/receipt-codes.json](broker/receipt-codes.json)). A request number
+such as `7.0` is sent as `7`; a fraction, string or boolean is `invalid-request`. The plugin adds its own codes: `identity-not-configured` (the profile has no
 identity; the broker is not started), `invalid-request` (also a request over the
 broker's 64 KiB or a body over 32 KiB of UTF-8, refused before the broker starts),
 `invalid-settings`, `broker-unavailable`, `broker-timeout` (with the `operationId`,
@@ -218,7 +221,7 @@ plugins:
         identity: claude        # claude, codex, qwen or none
         node_path: /usr/local/bin/node  # required: absolute Node path (Windows: C:\Program Files\nodejs\node.exe)
         broker_dir: ""          # optional: absolute path; empty uses the shipped broker/
-        timeout_seconds: 300    # optional: 1 to 3600
+        timeout_seconds: 300    # optional: broker execution deadline, 1 to 3600
         checkout_roots: []      # optional: absolute directories that must hold every push checkout
 ```
 
@@ -227,9 +230,15 @@ on Windows `where.exe node`, once, while setting up). The plugin never looks Nod
 on `PATH`; a missing or relative value fails with `invalid-settings` and starts
 nothing. Set `checkout_roots` to the directories where the agent's clones live to
 keep `github_branch_push` from reading any other directory: the checkout string
-must lie inside a root before any filesystem call, and its resolved path (links
+must have no `..` component (refused with or without roots) and lie inside a root
+before any filesystem call, and its resolved path (links
 and junctions followed) inside a resolved root afterwards, compared
 case-insensitively on Windows.
+
+`timeout_seconds` is the broker's execution deadline, not a bound on the whole call:
+when it passes, stopping the process tree may add a bounded cleanup time (at most
+about 40 seconds: `taskkill` up to 30 on Windows, then 5 each for the child and its
+output pipe) before the call returns `broker-timeout`.
 
 Two profiles with the same identity act as the same bot.
 

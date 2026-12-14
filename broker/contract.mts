@@ -5,18 +5,27 @@ export type IssueOperation = typeof ISSUE_OPERATIONS[number];
 export type Operation = IssueOperation | typeof GITHUB_OPERATIONS[number];
 export type Request = { operationId: string; repository: string; operation: Operation | 'verify' | 'identity'; issueNumber?: number; title?: string; body?: string; labels?: string[]; state?: 'open' | 'closed'; stateReason?: 'completed' | 'not_planned' | 'reopened';
   branch?: string; sha?: string; head?: string; base?: string; draft?: boolean; prNumber?: number; runId?: number; failedOnly?: boolean };
-export type ErrorCode = 'invalid-request' | 'label-required' | 'policy-disabled' | 'policy-invalid' | 'key-access-denied' | 'auth-refused' | 'target-refused' | 'transport-failed' | 'verification-failed' | 'operation-conflict' | 'operation-busy' | 'receipt-invalid' | 'receipt-full' | 'outcome-unknown' | 'git-unavailable';
+// The fixed codes a receipt can carry. The plugin checks receipts against broker/receipt-codes.json,
+// which contract.test.mts holds equal to these lists (errors, reasons, details, causes beyond those, results).
+export const ERROR_CODES = ['invalid-request','label-required','policy-disabled','policy-invalid','key-access-denied','auth-refused','target-refused','transport-failed','verification-failed','operation-conflict','operation-busy','receipt-invalid','receipt-full','outcome-unknown','git-unavailable'] as const;
+export type ErrorCode = typeof ERROR_CODES[number];
 /** Fixed target refusal reasons, without provider text. */
-export type RefusalReason = 'default-branch' | 'pull-list-incomplete' | 'open-pull-request' | 'pull-not-found' | 'pull-not-closed' | 'foreign-head' | 'pull-head-mismatch'
-  | 'foreign-author' | 'open-base-pull-request' | 'branch-rules' | 'pull-ref-mismatch' | 'protected-branch' | 'head-moved' | 'unexpected-answer'
-  | 'pull-not-open-draft' | 'workflow-incomplete' | 'workflow-unbound' | 'workflow-not-green' | 'checks-not-green';
+export const REFUSAL_REASONS = ['default-branch','pull-list-incomplete','open-pull-request','pull-not-found','pull-not-closed','foreign-head','pull-head-mismatch',
+  'foreign-author','open-base-pull-request','branch-rules','pull-ref-mismatch','protected-branch','head-moved','unexpected-answer',
+  'pull-not-open-draft','workflow-incomplete','workflow-unbound','workflow-not-green','checks-not-green'] as const;
+export type RefusalReason = typeof REFUSAL_REASONS[number];
 /** Fixed classes of a failed provider answer, without provider text. */
-export type TransportDetail = 'http-401' | 'http-403' | 'http-404' | 'http-409' | 'http-422' | 'http-429' | 'http-4xx' | 'http-5xx'
-  | 'network' | 'timeout' | 'redirect' | 'oversized' | 'bad-json' | 'other';
+export const TRANSPORT_DETAILS = ['http-401','http-403','http-404','http-409','http-422','http-429','http-4xx','http-5xx',
+  'network','timeout','redirect','oversized','bad-json','other'] as const;
+export type TransportDetail = typeof TRANSPORT_DETAILS[number];
 /** Fixed detail of a failure: a transport class or the outcome of the Ready mutation answer. */
-export type Detail = TransportDetail | 'graphql-forbidden' | 'graphql-not-found' | 'graphql-unprocessable' | 'graphql-other' | 'ready-unconfirmed';
+export const DETAILS = [...TRANSPORT_DETAILS,'graphql-forbidden','graphql-not-found','graphql-unprocessable','graphql-other','ready-unconfirmed'] as const;
+export type Detail = typeof DETAILS[number];
 /** The closed set a failed mutation step reports as `cause`; never provider text. */
-export type Cause = ErrorCode | RefusalReason | Detail | 'receipt-write';
+export const CAUSES = [...ERROR_CODES,...REFUSAL_REASONS,...DETAILS,'receipt-write'] as const;
+export type Cause = typeof CAUSES[number];
+/** What a verified branch deletion reports as `result`. */
+export const DELETE_RESULTS = ['deleted','absent'] as const;
 export class BrokerError extends Error {
   code: ErrorCode; reason?: RefusalReason; detail?: Detail;
   constructor(code: ErrorCode, reason?: RefusalReason, detail?: Detail) { super(code); this.code = code; if (reason) this.reason = reason; if (detail) this.detail = detail; }
