@@ -94,8 +94,6 @@ try {
   $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
   $wanted = New-Object Security.AccessControl.DirectorySecurity
   $wanted.SetSecurityDescriptorSddlForm("O:${me}D:P(A;OICI;FA;;;${me})", 'Owner, Access')
-  $fileOwner = New-Object Security.AccessControl.FileSecurity
-  $fileOwner.SetOwner([Security.Principal.SecurityIdentifier]$me)
   # Not Set-Acl: it rewrites the whole descriptor, SACL included, and needs SeSecurityPrivilege, which a
   # standard account lacks. SetAccessControl writes only the owner and access sections set above.
   $item.SetAccessControl($wanted)
@@ -107,6 +105,9 @@ try {
   foreach ($rule in $rules) { if ($rule.IdentityReference.Value -ne $me -or [int]$rule.AccessControlType -ne 0) { throw 'foreign-rule' } }
   foreach ($file in @(Get-ChildItem -LiteralPath $path -Force -File)) {
     if (([int]$file.Attributes -band 1024) -ne 0) { throw 'file-reparse' }
+    # A new object per file: SetAccessControl writes only the sections changed since the last write.
+    $fileOwner = New-Object Security.AccessControl.FileSecurity
+    $fileOwner.SetOwner([Security.Principal.SecurityIdentifier]$me)
     $file.SetAccessControl($fileOwner)
     $fileAcl = $file.GetAccessControl('Owner, Access')
     if ($fileAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $me) { throw 'file-owner' }
