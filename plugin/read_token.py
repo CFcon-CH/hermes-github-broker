@@ -18,7 +18,9 @@ Generations are immutable: each mint writes a new ``g-<id>`` directory (``config
 the profile's lock, and no later call changes it while its token is valid, so a running child keeps what it
 was given. ``state.json`` beside them holds no secret: the current generation, each live generation's
 expiry, the next mint attempt and a revision of the settings and the broker's policy. A refresh first
-writes it without a current generation, so a refusal is durable before any mint. A generation whose token
+writes it without a current generation, so a refusal is durable before any mint; when a write that clears
+the current generation fails, that generation gets the placeholder at once, so it is never handed out again
+(a generation holding the placeholder is refused). A generation whose token
 expired RETIRE seconds ago gets the placeholder in place of its token; its directory stays, since a child
 whose GH_CONFIG_DIR no longer existed would fall back to the keyring. On Windows a generation's ACL is
 checked when it is created and when this process first hands it out, not at every hand-out.
@@ -206,15 +208,28 @@ def policy_revision(home=account_home, windows: bool = runner.WINDOWS):
     return None if data is None else hashlib.sha256(data).hexdigest()
 
 
+def unique(pairs: list) -> dict:
+    """json.loads' object_pairs_hook: an object, unless a key repeats (ValueError: no valid answer)."""
+    keys = [key for key, _value in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError('a repeated key')
+    return dict(pairs)
+
+
+def decode(stdout: bytes):
+    """The JSON of `stdout`, or None when it is none or names a key twice."""
+    try:
+        return json.loads(stdout.decode('utf-8'), object_pairs_hook=unique)
+    except ValueError:
+        return None
+
+
 def parse(stdout: bytes, code: int, request: dict, identity: str, now: float):
     """(token, expiry in epoch seconds, policy revision) of a complete, unexpired token.read answer to
     `request`; None only for exit status 1 with exactly the broker's transport-failed answer to token.read,
-    {"ok":false,"error":"transport-failed"} (transient); DENIED for anything else."""
+    {"ok":false,"error":"transport-failed"} (transient); DENIED for anything else, a repeated key included."""
     if code != 0:
-        try:
-            failure = json.loads(stdout.decode('utf-8'))
-        except ValueError:
-            failure = None
+        failure = decode(stdout)
         if (code == 1 and isinstance(failure, dict) and set(failure) == TRANSIENT and failure['ok'] is False
                 and failure['error'] == 'transport-failed'):
             note('token.read failed: transport-failed')
@@ -223,10 +238,7 @@ def parse(stdout: bytes, code: int, request: dict, identity: str, now: float):
         known = error and error != 'transport-failed'  # An extended transport-failed answer is no valid one.
         note(f'token.read failed: {error}' if known else 'token.read gave no valid answer')
         return DENIED
-    try:
-        answer = json.loads(stdout.decode('utf-8'))
-    except ValueError:
-        answer = None
+    answer = decode(stdout)
     if not (isinstance(answer, dict) and set(answer) == FIELDS and answer['ok'] is True
             and answer['operationId'] == request['operationId'] and answer['operation'] == 'token.read'
             and answer['runtime'] == identity and isinstance(answer['repositories'], list)
@@ -513,7 +525,10 @@ class SessionEnv:
 
     def commit(self, directory: Path, state: dict, written, created=None) -> bytes:
         """Write `state` unless `written` already holds it; returns what state.json now holds. When it cannot
-        be written, the generation `created` in this call is removed: no state names it, no child has it."""
+        be written, the generation `created` in this call is removed: no state names it, no child has it.
+        And a write that would have cleared the generation state.json still names makes that generation's
+        refusal durable another way: its hosts.yml gets the placeholder, so no resolver hands it out again,
+        whatever revision comes back."""
         data = encode(state)
         if data != written:
             try:
@@ -521,6 +536,9 @@ class SessionEnv:
             except Exception:
                 if created is not None:
                     shutil.rmtree(directory / created, ignore_errors=True)
+                named = json.loads(written)['current'] if written else None
+                if named is not None and named != state['current'] and not placeholder(directory, named):
+                    note(f'{named} could not be withdrawn after a failed state write')
                 raise
         return data
 
@@ -573,8 +591,9 @@ class SessionEnv:
             return None
         generation = directory / name
         self.private(generation)
-        if (verified(generation / 'config.yml', self._windows) != CONFIG
-                or not HOSTS.fullmatch(verified(generation / 'hosts.yml', self._windows) or b'')):
+        content = verified(generation / 'hosts.yml', self._windows) or b''
+        if (verified(generation / 'config.yml', self._windows) != CONFIG or not HOSTS.fullmatch(content)
+                or content == hosts(PLACEHOLDER)):  # A withdrawn generation holds no token.
             raise Refused(f'{name} does not read back')
         if self._policy() != policy:
             raise Refused('the policy changed before the hand-out')

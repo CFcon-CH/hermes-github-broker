@@ -383,13 +383,18 @@ refusal stands for every process even when the final write fails. A generation t
 was never published is removed, where possible, when that final write fails; a crash
 between its creation and that write can leave an untracked generation, which is never
 handed out. After the final write the plugin hashes `policy.json` once more, with the
-expiry check, right before it returns the generation, and refuses on a change. Only
-`transport-failed` (a failure that may pass, with a non-zero exit and a complete
-broker error receipt for this request and identity) gives the previous generation
-back, and only while it is still valid and `policy.json` unchanged. Every other outcome hands
-out the refused path at once instead of a still valid generation: every other
-broker error (`provider-refused` included), a malformed or missing answer (a broker
-timeout included), settings that start no broker, and any unexpected failure.
+expiry check, right before it returns the generation, and refuses on a change. When a
+state write that clears the current generation fails, the plugin puts the placeholder
+into that generation's `hosts.yml` at once (and logs it if that fails too), and a
+generation that holds the placeholder is always refused, so the old state can never
+hand it out again, not even when the old policy returns. Only `transport-failed` (a
+failure that may pass) gives the previous generation back: exit status 1 and exactly
+the bare broker error `{"ok": false, "error": "transport-failed"}`, no other or
+repeated key; and only while that generation is still valid and `policy.json`
+unchanged. Any other answer drops the cached token and hands out the refused path at
+once instead of a still valid generation: every other broker error
+(`provider-refused` included), a malformed or missing answer (a broker timeout
+included), settings that start no broker, and any unexpected failure.
 
 None of this revokes anything. A child already started keeps its `GH_CONFIG_DIR`,
 and its generation keeps its token until the token expires (about an hour); a
