@@ -73,8 +73,14 @@ class Clock:
 
 
 @pytest.fixture
-def env(tmp_path, broker, child, config):
-    """A resolver over mutable settings and policy, a profile home under tmp_path and a settable clock."""
+def env(request, tmp_path, broker, child, config, monkeypatch):
+    """A resolver over mutable settings and policy, a profile home under tmp_path and a settable clock.
+
+    On Windows only tests marked real_acl run the PowerShell ACL script (seconds per start); the others
+    take the directory as restricted.
+    """
+    if 'real_acl' not in request.keywords:
+        monkeypatch.setattr(read_token, 'restrict', lambda _path: True)
     settings, clock, home = values(broker), Clock(), tmp_path / 'profile'
     home.mkdir()
     shared = SimpleNamespace(policy='policy-1')
@@ -137,6 +143,7 @@ def test_the_policy_revision_is_the_hash_of_the_broker_policy(tmp_path):
     assert read_token.policy_revision(unknown) is None
 
 
+@pytest.mark.real_acl
 def test_resolver_sets_the_private_config_directory_and_unsets_other_logins(env):
     result = env.resolver('session-1')
     assert result == {'GH_CONFIG_DIR': str(env.directory), 'GH_HOST': None, 'GH_ENTERPRISE_TOKEN': None,
@@ -273,6 +280,7 @@ def test_the_token_is_never_logged(env, caplog):
     assert TOKEN not in caplog.text and caplog.records == []
 
 
+@pytest.mark.real_acl
 def test_processes_share_one_token_and_never_mint_twice_at_once(env):
     """Two resolvers stand for two Hermes processes of one profile: the second waits and takes the first's token."""
     entered, release = threading.Event(), threading.Event()
@@ -563,6 +571,7 @@ def gh(config_dir: str, *args: str) -> subprocess.CompletedProcess:
                           check=False)
 
 
+@pytest.mark.real_acl
 def test_gh_reads_the_published_token_and_never_falls_through(env, tmp_path):
     """The real gh (on PATH; GitHub runners have it) resolves the published token, and the placeholder when there is none."""
     def gh_token():
