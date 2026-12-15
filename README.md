@@ -261,7 +261,7 @@ Two profiles with the same identity act as the same bot.
 Call `github_identity` with a configured repository. It reads only the policy and
 returns the bot's name and email; then try a harmless write such as
 `github_issue_comment` on a test issue. With `token.read` listed, let the agent run
-`gh auth status` (it names `<profile home>/github-broker-gh/hosts.yml`) and
+`gh auth status` (it names `<profile home>/github-broker-gh/g-<id>/hosts.yml`) and
 `gh pr list --repo <owner>/<name>` in its terminal.
 
 ## Read access for gh
@@ -272,23 +272,31 @@ token with exactly `contents`, `issues`, `pull_requests`, `actions`, `checks` an
 repositories of the identity's policy, not the whole installation, and refuses a
 token that names other permissions or other repositories. It needs `token.read` in
 the identity's `operations`, writes nothing (no receipt, no lock), and answers
-`{"ok":true,"operationId":…,"operation":"token.read","runtime":…,"token":…,"expiresAt":…,"repositories":[…]}`.
+`{"ok":true,"operationId":…,"operation":"token.read","runtime":…,"token":…,"expiresAt":…,"repositories":[…],"policyRevision":…}`,
+where `policyRevision` is the SHA-256 of the `policy.json` bytes the mint was checked
+against. GitHub refusing the mint (HTTP 401, 403, 404 or any other unexpected answer)
+is `provider-refused`; only a failure that may pass (network, timeout, HTTP 429 or
+5xx) is `transport-failed`.
 The token lives about an hour and is the broker's only output that contains a secret.
 
 The plugin hands it to the agent's `gh` through Hermes' `ctx.register_session_env`:
 every subprocess a session starts (terminal foreground and background,
 `execute_code`'s `terminal()`) gets
 
-- `GH_CONFIG_DIR=<profile home>/github-broker-gh` (owner-only: `0700` on POSIX, on
-  Windows owned by your account with your account as its only grantee; its files are
-  `0600` or inherit that rule), whose `hosts.yml` holds the token for `github.com`
-  and whose `config.yml` pins gh's config version, so gh runs no migration;
+- `GH_CONFIG_DIR=<profile home>/github-broker-gh/g-<id>`, a generation directory
+  (owner-only: directories exactly `0700` and files exactly `0600` on POSIX; on
+  Windows owned by your account with your account as its only grantee, every file
+  holding only that rule, inherited), whose `hosts.yml` holds the token for
+  `github.com` and whose `config.yml` pins gh's config version, so gh runs no
+  migration;
 - `GH_HOST`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` unset, which Hermes
   otherwise passes through and which would point gh at another login.
 
 The plugin mints the token again five minutes before it expires (at the next
-subprocess start) and waits a minute after a failed or refused mint. It never logs
-the token or returns it to a tool.
+subprocess start) and waits a minute after a mint attempt before the next. It never
+logs the token or returns it to a tool; each failure is logged as one warning with a
+fixed reason (the failing step, an exception's type, a broker error code or the ACL
+script's step), never a message, path content or secret.
 
 Why a file and not `GH_TOKEN`: Hermes removes `GH_TOKEN` and `GITHUB_TOKEN` from
 every value a plugin's session resolver returns (Tier 1 credentials,
@@ -297,7 +305,11 @@ every value a plugin's session resolver returns (Tier 1 credentials,
 `terminal.env_passthrough` cannot bring a Tier 1 name back. `GH_CONFIG_DIR` passes.
 No Hermes configuration is needed beyond a Hermes that has `ctx.register_session_env`.
 
-Supported start paths: the guarantees below hold only for a Hermes with
+Supported start paths: the refused path and the generations protect only `gh`
+reading `github.com` inside a Hermes session. Other hosts are not covered: `GH_HOST`
+is unset, but a `--hostname` or a repository on another host finds no token in
+`hosts.yml`, and gh falls back to its keyring for that host. And the guarantees
+below hold only for a Hermes with
 `ctx.register_session_env` and only for the subprocesses it resolves session values
 for, that is those that carry the session's `HERMES_SESSION_ID` (terminal foreground
 and background, `execute_code`'s `terminal()`). Hermes calls no resolver for a child
@@ -311,47 +323,67 @@ guard against using the operator's login by accident, not a sandbox: a process o
 the same OS account can unset `GH_CONFIG_DIR` or read the keyring itself.
 
 Fail closed: a `gh` whose configuration names no token for `github.com`, or that
-gets no `GH_CONFIG_DIR` at all, falls back to the operator's login in the OS keyring
-(where `gh auth login` stores it; cli/cli `internal/config/config.go`,
-`ActiveToken`). So while `read_token` is on the resolver always sets
-`GH_CONFIG_DIR`, and to one of two places only:
+gets no `GH_CONFIG_DIR` at all, or whose `GH_CONFIG_DIR` does not exist, falls back
+to the operator's login in the OS keyring (where `gh auth login` stores it; cli/cli
+`internal/config/config.go`, `ActiveToken`). So while `read_token` is on the
+resolver always sets `GH_CONFIG_DIR`, and to one of two places only:
 
-- the profile's `github-broker-gh` after this very call wrote `config.yml` and
-  `hosts.yml` and read both back as private regular files with exactly that content,
-  in the same directory (no link, junction or other reparse point, POSIX: owned by
-  your account). `hosts.yml` then holds either a valid token or, without one (no
-  `token.read` in the policy, a refused or failed mint, an expired token, identity
-  `none` with `read_token: true`), the fixed placeholder
-  `hermes-github-broker-no-token`, and gh fails with HTTP 401;
-- otherwise (the directory is a link or another account's, cannot be created,
-  written or locked, or does not read back) a path that gh cannot load:
-  `/dev/null/github-broker-gh` (`/dev/null` is no directory), on Windows
-  `C:\Windows\github-broker-gh|refused` (`|` is in no Windows name). gh then stops
-  with "failed to read configuration" before any request. A failed write never
-  leaves an older token or another identity's token selected.
+- a generation `github-broker-gh/g-<id>` that, in this very call, read back as a
+  private real directory (no link, junction or other reparse point; POSIX: owned
+  by your account) holding exactly `config.yml` and a `hosts.yml` with a token,
+  and whose token was still valid after that check;
+- otherwise a path that gh cannot load: `/dev/null/github-broker-gh` (`/dev/null` is
+  no directory), on Windows `C:\Windows\github-broker-gh|refused` (`|` is in no
+  Windows name). gh then stops with "failed to read configuration" before any
+  request. This covers every failure, an exception in any step included (reading
+  the settings, finding the profile home, the lock, the mint, a write, the ACL
+  script, the read-back), and every state without a valid token: no `token.read`
+  in the policy, a refused or failed mint, an expired token, identity `none` with
+  `read_token: true`. Only `read_token: false` makes the resolver set nothing.
 
-`hosts.yml` is also the token cache of every Hermes process of the profile: its
-first line, a YAML comment gh ignores, records the token's expiry, the next mint
-attempt and a revision of the plugin settings and the broker's `policy.json`
-(`~/.hermes/github-broker/policy.json` of the OS account). Each call takes one lock
-(`.lock` in the directory) across threads and processes, reads that state, mints if
-needed and writes, so no process writes an older token over a newer one or over
-the placeholder, and two processes never mint at once. On Windows a call waits about
-ten seconds for the lock and then gets the refused path. Any change of
-`policy.json` (a repository or `token.read` removed) makes the next call mint
-again, and a refusal of the broker (every error but `transport-failed`) replaces a
-still valid token with the placeholder at once; only `transport-failed` or a broker
-that gives no answer keeps a still valid token until the next attempt. That stops
-new `gh` calls from using the token; it does not revoke it. A token already issued,
-or copied out of `hosts.yml`, stays valid at GitHub until it expires (about an hour)
-unless you revoke it there (`DELETE /installation/token` with that token, or
-suspend or uninstall the App).
+Generations are immutable. Each mint writes a new `g-<id>` under the profile's lock
+(`github-broker-gh/.lock`, across threads and processes) and no later call changes
+it while its token is valid, so a child keeps reading exactly what it was given and
+every later subprocess gets the newest generation without any write.
+`github-broker-gh/state.json` holds no secret: the current generation, each
+generation's expiry, the next mint attempt and a revision of the plugin settings and
+the broker's `policy.json` (`~/.hermes/github-broker/policy.json` of the OS
+account). The token is stored once, in its generation's `hosts.yml`. Two processes
+never mint at once; on Windows a call waits about ten seconds for the lock and then
+gets the refused path.
+
+A new generation is minted only when the current one is within five minutes of its
+expiry, or when the settings or `policy.json` changed. Any change of `policy.json`
+(a repository or `token.read` removed) makes the next call mint again. The plugin
+publishes a token only when the `policyRevision` the broker returns equals the hash
+it measured before the mint, so a policy changed during the mint publishes nothing.
+A refusal of the broker (every error but `transport-failed`, `provider-refused`
+included) hands out the refused path at once instead of a still valid generation;
+only `transport-failed` or a broker that gives no answer keeps handing out a still
+valid generation until it expires.
+
+None of this revokes anything. A child already started keeps its `GH_CONFIG_DIR`,
+and its generation keeps its token until the token expires (about an hour); a
+token issued, or copied out of `hosts.yml`, stays valid at GitHub until then unless
+you revoke it there (`DELETE /installation/token` with that token, or suspend or
+uninstall the App). Five minutes after a generation's token expired, the plugin
+replaces that token with the fixed placeholder `hermes-github-broker-no-token` (gh
+then fails with HTTP 401). It keeps the two small files and the directory: a child
+whose `GH_CONFIG_DIR` vanished would fall back to the keyring, so the plugin never
+removes a generation. Remove old `g-<id>` directories yourself only when no
+process started from a session can still use them.
 
 On Windows the plugin runs a fixed PowerShell script (by absolute path under
-`C:\Windows`, with a constructed environment) once per directory and process: it
-refuses a reparse point and makes your account the owner and the only grantee of the
-directory, inheritance cut; files written into it inherit that single rule. A
-directory that cannot be set so is refused (refused path).
+`C:\Windows`, with a constructed environment) once per directory and process, for
+`github-broker-gh` and for each generation: it refuses a reparse point, makes your
+account the owner and the only grantee of the directory, inheritance cut, and checks
+that every file in it holds only that rule, inherited. A directory that cannot be set
+so, or holds a file with another rule, is refused (refused path); the log names the
+failing step (or the exception type and HRESULT) the script reports.
+
+Known limit: the plugin checks `github-broker-gh` and its generations, not the
+directories above them. The profile home is trusted operator space: a process
+that can replace a directory on that path can redirect `gh` anyway.
 
 `git` is not affected: public repositories need no credential to fetch, and writes go
 through the broker. A `gh` set up as git's credential helper (`gh auth setup-git`)
@@ -362,24 +394,13 @@ answers with the read-only token.
 Hermes' kanban completion gate (`hermes_cli/kanban_pr_acceptance.py`) runs `gh api`
 outside the agent's session, as the card's assignee profile, with `GH_TOKEN`,
 `GITHUB_TOKEN` and `GH_CONFIG_DIR` taken from that profile's own `.env` and secret
-sources. To make it read with the App token too, set in the profile's `.env`:
-
-```sh
-GH_CONFIG_DIR=<profile home>/github-broker-gh
-```
-
-and set no `GH_TOKEN` or `GITHUB_TOKEN` there (gh prefers them). The gate then reads
-the same `hosts.yml`. Limits, not verified against a live App: the file is refreshed
-only when a session of that profile starts a subprocess, so a gate that runs more than
-an hour after the last one reads an expired token and fails with HTTP 401 (the gate
-reports an authentication failure, it never falls back); and the gate's GraphQL query
-reads the base branch's `branchProtectionRule`, which GitHub may refuse to an App
-without `administration: read` (the token has none). The `.env` value also applies to
-Hermes' own `gh` calls for that profile.
-The gate reads the directory without the plugin's checks: before a session of the
-profile first wrote it, or after you remove it, the directory names no token and
-the gate's `gh` falls back to the keyring login, so let one session start a
-subprocess first and do not delete `github-broker-gh` while it is configured there.
+sources. The plugin does not cover it: the gate gets no session environment, so it
+uses whatever login it finds, the operator's keyring included. This plugin offers no
+supported way to point the gate at the App token. A `GH_CONFIG_DIR` set in the
+profile's `.env` is no identity boundary: it is read without any of the checks
+above, names a generation that changes every hour, and a directory that is missing
+or names no token lets `gh` fall back to the keyring login. Run the gate with a
+credential you choose for it, or not at all.
 
 ## Security notes
 
@@ -430,8 +451,9 @@ python -m pytest    # 100 % line and branch coverage of __init__.py and plugin/
 ```
 
 The plugin tests also run the real GitHub CLI (`gh` on `PATH`, as on GitHub's runners)
-to show that it reads the published token and, without one, the placeholder, and
-that the refused path stops it.
+to show that it reads the published token and that the refused path stops it, also
+after an injected publication failure with an account home that holds no login. Two
+real OS processes show that one profile mints once under the lock.
 
 The Python end-to-end tests run the real broker with a synthetic OS account home.
 The plugin forwards no `NODE_OPTIONS`, so each test sets `broker_dir` to its own
