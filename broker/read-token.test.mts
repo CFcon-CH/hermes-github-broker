@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { createHash, randomUUID, verify } from 'node:crypto';
 import { run as claude } from './github-claude.mts';
@@ -171,6 +173,19 @@ const failures:[string,typeof fetch,string][] = [
 for (const [name,failing,error] of failures) test(`token.read reports ${name} from GitHub as ${error}`,async(t)=>{
   const dir=root(t,'claude');
   assert.deepEqual(await claude(request(),{root:dir,fetch:failing}),{ok:false,error});
+});
+
+test('token.read reports a redirect that native fetch refuses as provider-refused, without following it',async(t)=>{
+  const dir=root(t,'claude');
+  let followed=0;
+  const target=http.createServer((_req,res)=>{followed++;res.end('{}');});
+  const origin=http.createServer((_req,res)=>{res.writeHead(302,{location:`http://127.0.0.1:${(target.address() as AddressInfo).port}/`});res.end();});
+  await Promise.all([target,origin].map(server=>new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve))));
+  t.after(()=>{target.close();origin.close();});
+  // The real fetch with the broker's own init (redirect:'error'), pointed at a local 302.
+  const redirecting:typeof fetch=async(_url,init)=>fetch(`http://127.0.0.1:${(origin.address() as AddressInfo).port}/`,init);
+  assert.deepEqual(await claude(request(),{root:dir,fetch:redirecting}),{ok:false,error:'provider-refused'});
+  assert.equal(followed,0);
 });
 
 test('token.read reports a GitHub request that times out as transport-failed',async(t)=>{

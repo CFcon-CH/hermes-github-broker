@@ -36,6 +36,10 @@ test('a refused HTTP answer fails as transport-failed with its status class only
 test('redirect, oversized and malformed answers each have a fixed detail', async () => {
   const redirected = async () => { const response = Response.json({id:1}); Object.defineProperty(response,'redirected',{value:true}); return response; };
   assert.equal(await detail(redirected),'redirect');
+  // Native fetch with redirect:'error' rejects a 3xx itself; a bare TypeError stays network.
+  assert.equal(await detail(async () => { throw new TypeError('fetch failed',{cause:new Error('unexpected redirect')}); }),'redirect');
+  assert.equal(await detail(async () => { throw new TypeError('fetch failed',{cause:new Error(CANARY)}); }),'network');
+  assert.equal(await detail(async () => { throw new TypeError('fetch failed'); }),'network');
   assert.equal(await detail(async () => new Response('{}',{headers:{'content-length':'1048577'}})),'oversized');
   assert.equal(await detail(async () => new Response('x'.repeat(1048577))),'oversized');
   assert.equal(await detail(async () => new Response(`{${CANARY}`)),'bad-json');
