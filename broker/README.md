@@ -83,7 +83,8 @@ requires `token.read` in the runtime's policy `operations` (version 2; else
 (`GET /app`) and its installation (`GET /app/installations/<id>`, not suspended,
 granting every read permission), and mints one installation token with
 `repository_ids` set to every repository ID of the runtime's policy (each once) and
-the read permissions above. It refuses (`auth-refused`) a token that does not name
+the read permissions above. A policy that names one repository ID under two slugs, or
+one slug under two IDs, is `policy-invalid` before any request. It refuses (`auth-refused`) a token that does not name
 its permissions, names any other permission or level besides `metadata: read`, is
 not `repository_selection: selected`, or does not list exactly the policy's
 repositories, each public under its policy slug; and one valid for 15 s or less. It
