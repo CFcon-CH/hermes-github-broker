@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import { exact, fail, GITHUB_OPERATIONS, ISSUE_OPERATIONS, object, positive, READ_OPERATIONS, slug } from './contract.mts';
@@ -70,7 +71,13 @@ export function validatePolicy(value: unknown, runtime: Runtime, request: Reques
     return result;
   } catch (e) { if (e instanceof Error && e.message === 'policy-disabled') throw e; fail('policy-invalid'); }
 }
+/** The runtime's identity and the policy's revision: the SHA-256 (hex) of exactly the policy bytes read and checked. */
+export async function readPolicy(root: string, runtime: Runtime, request: Request | ReadRequest): Promise<{identity:Identity; revision:string}> {
+  try {
+    const bytes = await readProtected(root, 'policy.json', 65536);
+    return {identity: validatePolicy(JSON.parse(bytes.toString('utf8')), runtime, request), revision: createHash('sha256').update(bytes).digest('hex')};
+  } catch (e) { if (e instanceof Error && ['policy-invalid','policy-disabled'].includes(e.message)) throw e; return fail('policy-disabled'); }
+}
 export async function loadPolicy(root: string, runtime: Runtime, request: Request | ReadRequest): Promise<Identity> {
-  try { return validatePolicy(JSON.parse((await readProtected(root, 'policy.json', 65536)).toString('utf8')), runtime, request); }
-  catch (e) { if (e instanceof Error && ['policy-invalid','policy-disabled'].includes(e.message)) throw e; return fail('policy-disabled'); }
+  return (await readPolicy(root, runtime, request)).identity;
 }

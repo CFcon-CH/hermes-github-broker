@@ -44,7 +44,8 @@ branch only while it is still at that sha; it reads back the ref as absent. Its
 handler declares `requests: 11` against the default limit of ten. `transport.mts`
 sends no `DELETE`. It returns a JSON array as `items` in explicit
 list mode, and admits a separate fixed Actions list route for Ready.
-Every transport failure stays `transport-failed`; the thrown `BrokerError`
+Every transport failure stays `transport-failed` (only `token.read` reports a
+non-transient one as `provider-refused`); the thrown `BrokerError`
 also carries a fixed `detail` (HTTP status class, network, timeout, redirect,
 oversized or bad JSON). `ready.mts` sets a fixed GraphQL or `ready-unconfirmed`
 detail on its `outcome-unknown`. When the mutation step fails, `broker.mts` keeps
@@ -97,6 +98,8 @@ runtime must list `token.read`), key, then `authenticateRead` in `auth.mts`, whi
 shares the App, installation and token checks with the per-operation path and asks
 for one read-only token for every policy repository, three requests in all. It holds
 no lock and writes nothing; its token is the broker's only output that carries a secret.
+It returns the SHA-256 of the policy bytes `config.mts` `readPolicy` read, so the
+plugin can tell a policy that changed during the mint.
 `contract.mts` owns strict input and fixed errors; `config.mts` selects canonical
 policy (schema 1 for issue operations, schema 2 for every operation and the
 allowed author bots) and validates runtime/repository scope. The separate repository

@@ -3,11 +3,12 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
-import threading
+import time
 import types
 import uuid
 from datetime import datetime, timezone
@@ -17,13 +18,16 @@ from types import SimpleNamespace
 import pytest
 
 from plugin import read_token, runner
-from plugin.read_token import DENIED, DIRECTORY, PLACEHOLDER, REFRESH, REFUSED, RETRY, SessionEnv
+from plugin.read_token import DENIED, DIRECTORY, PLACEHOLDER, REFRESH, REFUSED, RETIRE, RETRY, Refused, SessionEnv
 
 TOKEN = 'ghs_syntheticReadOnly.0'
 NOW = 1_800_000_000.0
 NODE = sys.executable
+POLICY = hashlib.sha256(b'policy-1').hexdigest()
+CHANGED = hashlib.sha256(b'policy-2').hexdigest()
 REFUSAL = (1, b'{"ok":false,"error":"policy-invalid"}')
 TRANSPORT = (1, b'{"ok":false,"error":"transport-failed"}')
+WORKER = Path(__file__).resolve().parent / 'read_token_worker.py'
 
 
 def iso(epoch: float) -> str:
@@ -32,8 +36,13 @@ def iso(epoch: float) -> str:
 
 def answer(request: dict, runtime: str = 'claude', **edit) -> dict:
     body = {'ok': True, 'operationId': request['operationId'], 'operation': 'token.read', 'runtime': runtime,
-            'token': TOKEN, 'expiresAt': iso(NOW + 3600), 'repositories': ['example/project']}
+            'token': TOKEN, 'expiresAt': iso(NOW + 3600), 'repositories': ['example/project'],
+            'policyRevision': POLICY}
     return {**body, **edit}
+
+
+def token_answer(**edit):
+    return lambda request: (0, json.dumps(answer(request, **edit)).encode())
 
 
 @pytest.fixture
@@ -47,15 +56,15 @@ def broker(tmp_path):
 
 @pytest.fixture
 def child(monkeypatch):
-    """Answers each broker start with `reply(request)` (default: a valid token) and records it."""
-    state = SimpleNamespace(calls=[], reply=None)
+    """Answers each broker start with `reply(request)` (default: a valid token for `policy`) and records it."""
+    state = SimpleNamespace(calls=[], reply=None, policy=POLICY)
 
     def run(argv, data, cwd, timeout):
         request = json.loads(data)
         state.calls.append(SimpleNamespace(argv=argv, request=request, cwd=cwd, timeout=timeout))
         if state.reply:
             return state.reply(request)
-        return 0, json.dumps(answer(request)).encode()
+        return 0, json.dumps(answer(request, policyRevision=state.policy)).encode()
     monkeypatch.setattr(runner, 'run_child', run)
     return state
 
@@ -74,31 +83,42 @@ class Clock:
 
 @pytest.fixture
 def env(request, tmp_path, broker, child, config, monkeypatch):
-    """A resolver over mutable settings and policy, a profile home under tmp_path and a settable clock.
+    """A resolver over mutable settings and policy (child.policy), a profile home under tmp_path and a clock.
 
     On Windows only tests marked real_acl run the PowerShell ACL script (seconds per start); the others
-    take the directory as restricted.
+    take each directory as restricted.
     """
     if 'real_acl' not in request.keywords:
-        monkeypatch.setattr(read_token, 'restrict', lambda _path: True)
+        monkeypatch.setattr(read_token, 'restrict', lambda _path: None)
     settings, clock, home = values(broker), Clock(), tmp_path / 'profile'
     home.mkdir()
-    shared = SimpleNamespace(policy='policy-1')
-    state = SimpleNamespace(settings=settings, clock=clock, home=home, child=child, shared=shared,
-                            directory=home / DIRECTORY, hosts=home / DIRECTORY / 'hosts.yml')
-    state.make = lambda: SessionEnv(config(settings), home=lambda: home, clock=clock, policy=lambda: shared.policy)
+    state = SimpleNamespace(settings=settings, clock=clock, home=home, child=child, directory=home / DIRECTORY)
+    state.make = lambda: SessionEnv(config(settings), home=lambda: home, clock=clock, policy=lambda: child.policy)
     state.resolver = state.make()
+    state.resolve = lambda: state.resolver('s')['GH_CONFIG_DIR']
     return state
 
 
-def hosts_token(path: Path) -> str:
-    lines = path.read_text(encoding='utf-8').splitlines()
-    assert lines[0].startswith(read_token.HEADER) and lines[1] == 'github.com:' and lines[3] == '    git_protocol: https'
-    return json.loads(lines[2].removeprefix('    oauth_token: '))
+def hosts_token(generation) -> str:
+    lines = (Path(generation) / 'hosts.yml').read_text(encoding='utf-8').splitlines()
+    assert lines[0] == 'github.com:' and lines[2] == '    git_protocol: https' and len(lines) == 3
+    return json.loads(lines[1].removeprefix('    oauth_token: '))
+
+
+def stored(env) -> dict:
+    return json.loads((env.directory / read_token.STATE).read_text(encoding='utf-8'))
+
+
+def generations(env) -> list:
+    return sorted(path.name for path in env.directory.iterdir() if path.name.startswith('g-'))
 
 
 def refuse(*_args, **_kwargs):
     raise PermissionError('refused')
+
+
+def messages(caplog) -> list:
+    return [record.getMessage() for record in caplog.records]
 
 
 @pytest.mark.parametrize('settings, expected', [
@@ -144,28 +164,36 @@ def test_the_policy_revision_is_the_hash_of_the_broker_policy(tmp_path):
 
 
 @pytest.mark.real_acl
-def test_resolver_sets_the_private_config_directory_and_unsets_other_logins(env):
+def test_resolver_hands_out_a_private_generation_and_unsets_other_logins(env):
     result = env.resolver('session-1')
-    assert result == {'GH_CONFIG_DIR': str(env.directory), 'GH_HOST': None, 'GH_ENTERPRISE_TOKEN': None,
+    generation = Path(result['GH_CONFIG_DIR'])
+    assert result == {'GH_CONFIG_DIR': str(generation), 'GH_HOST': None, 'GH_ENTERPRISE_TOKEN': None,
                       'GITHUB_ENTERPRISE_TOKEN': None}
-    assert set(result) == set(read_token.NAMES)
-    assert TOKEN not in json.dumps(result)
-    assert hosts_token(env.hosts) == TOKEN
-    assert (env.directory / 'config.yml').read_bytes() == b'version: "1"\n'
+    assert generation.parent == env.directory and read_token.GENERATION.fullmatch(generation.name)
+    assert set(result) == set(read_token.NAMES) and TOKEN not in json.dumps(result)
+    assert hosts_token(generation) == TOKEN
+    assert (generation / 'config.yml').read_bytes() == b'version: "1"\n'
+    assert sorted(path.name for path in env.directory.iterdir()) == ['.lock', generation.name, 'state.json']
+    assert sorted(path.name for path in generation.iterdir()) == ['config.yml', 'hosts.yml']
+    # The secret is stored once: state.json holds only what is no credential.
+    assert TOKEN not in (env.directory / 'state.json').read_text(encoding='utf-8')
+    assert stored(env) == {'current': generation.name, 'live': {generation.name: NOW + 3600}, 'retry': NOW + RETRY,
+                           'revision': stored(env)['revision']}
     if os.name != 'nt':
-        assert stat.S_IMODE(os.stat(env.directory).st_mode) == 0o700
-        assert stat.S_IMODE(os.stat(env.hosts).st_mode) == 0o600
+        for path in (env.directory, generation):
+            assert stat.S_IMODE(os.stat(path).st_mode) == 0o700
+        for path in (generation / 'config.yml', generation / 'hosts.yml', env.directory / 'state.json'):
+            assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     [call] = env.child.calls
     assert set(call.request) == {'operationId', 'operation'} and call.request['operation'] == 'token.read'
     assert uuid.UUID(call.request['operationId']).version == 4
     assert call.argv == [os.path.realpath(NODE), os.path.realpath(env.settings['broker_dir'] + '/github-claude.mts')]
     assert call.cwd == os.path.realpath(env.settings['broker_dir']) and call.timeout == read_token.MINT_TIMEOUT
-    assert sorted(path.name for path in env.directory.iterdir()) == ['.lock', 'config.yml', 'hosts.yml']
 
 
 def test_a_short_broker_timeout_bounds_the_mint(env):
     env.settings['timeout_seconds'] = 5
-    env.resolver('s')
+    env.resolve()
     assert env.child.calls[0].timeout == 5
 
 
@@ -175,63 +203,101 @@ def test_disabled_resolver_sets_nothing_and_starts_nothing(env):
     assert env.child.calls == [] and not env.directory.exists()
 
 
-def test_the_token_is_cached_and_minted_again_five_minutes_before_expiry(env):
-    for _ in range(3):
-        env.resolver('s')
-    assert len(env.child.calls) == 1
+def test_a_generation_is_handed_out_unchanged_until_a_new_one_replaces_it(env):
+    first = Path(env.resolve())
+    before = {name: os.stat(first / name) for name in ('config.yml', 'hosts.yml')}
+    assert [env.resolve() for _ in range(3)] == [str(first)] * 3
     env.clock.now = NOW + 3600 - REFRESH - 1
-    env.resolver('s')
-    assert len(env.child.calls) == 1
+    assert env.resolve() == str(first) and len(env.child.calls) == 1
     env.clock.now = NOW + 3600 - REFRESH
-    env.resolver('s')
-    assert len(env.child.calls) == 2
+    env.child.reply = token_answer(token='ghs_next', expiresAt=iso(NOW + 7200))
+    second = Path(env.resolve())
+    assert second != first and hosts_token(second) == 'ghs_next' and len(env.child.calls) == 2
+    # A child started earlier still reads exactly what it was given.
+    assert hosts_token(first) == TOKEN
+    for name, info in before.items():
+        assert (os.stat(first / name).st_mtime_ns, os.stat(first / name).st_ino) == (info.st_mtime_ns, info.st_ino)
+    assert stored(env)['live'] == {first.name: NOW + 3600, second.name: NOW + 7200}
 
 
-def test_a_failed_refresh_keeps_the_valid_token_and_waits_before_retrying(env):
-    env.resolver('s')
+def test_a_failed_refresh_keeps_the_valid_generation_and_waits_before_retrying(env):
+    first = env.resolve()
     env.child.reply = lambda request: TRANSPORT
     env.clock.now = NOW + 3600 - 60
-    env.resolver('s')
-    assert hosts_token(env.hosts) == TOKEN and len(env.child.calls) == 2
+    assert env.resolve() == first and len(env.child.calls) == 2
     env.clock.now += RETRY - 1
-    env.resolver('s')
-    assert len(env.child.calls) == 2
-    # Expired and still failing: the placeholder, never an empty config that would reach the keyring.
+    assert env.resolve() == first and len(env.child.calls) == 2
+    # Expired and still failing: the refused path, never a configuration without a token.
     env.clock.now = NOW + 3600
-    env.resolver('s')
-    assert hosts_token(env.hosts) == PLACEHOLDER and len(env.child.calls) == 3
+    assert env.resolve() == REFUSED and len(env.child.calls) == 3
+
+
+def test_a_slow_failing_refresh_hands_out_the_old_token_only_while_it_is_valid(env):
+    first = env.resolve()
+
+    def slow(until):
+        def reply(_request):
+            env.clock.now = until
+            return TRANSPORT
+        return reply
+    env.clock.now = NOW + 3400
+    env.child.reply = slow(NOW + 3410)
+    assert env.resolve() == first
+    env.clock.now = NOW + 3410 + RETRY
+    env.child.reply = slow(NOW + 3600)  # The mint outlasted the token: checked again after it.
+    assert env.resolve() == REFUSED
+    assert hosts_token(first) == TOKEN and len(env.child.calls) == 3
 
 
 def test_a_refusal_drops_a_still_valid_token_at_once(env):
-    env.resolver('s')
+    first = env.resolve()
     env.child.reply = lambda request: REFUSAL
     env.clock.now = NOW + 3600 - 60
-    assert env.resolver('s')['GH_CONFIG_DIR'] == str(env.directory)
-    assert hosts_token(env.hosts) == PLACEHOLDER and len(env.child.calls) == 2
+    assert env.resolve() == REFUSED and len(env.child.calls) == 2
+    assert stored(env)['current'] is None and hosts_token(first) == TOKEN  # Running children keep theirs.
 
 
-def test_a_policy_change_mints_again_and_its_refusal_denies_at_once(env):
-    env.resolver('s')
+@pytest.mark.parametrize('reply', [REFUSAL, (1, b'{"ok":false,"error":"provider-refused"}')])
+def test_a_policy_change_mints_again_and_its_refusal_denies_at_once(env, reply):
+    env.resolve()
+    env.child.reply = lambda request: reply
+    env.resolve()
+    assert len(env.child.calls) == 1
+    env.child.policy = CHANGED  # token.read or a repository removed from the policy
+    assert env.resolve() == REFUSED and len(env.child.calls) == 2
+
+
+def test_a_policy_that_changes_during_the_mint_publishes_nothing(env, caplog):
+    caplog.set_level(logging.WARNING)
+
+    def changing(request):
+        env.child.policy = CHANGED  # The broker read the new policy; the plugin measured the old one.
+        return 0, json.dumps(answer(request, policyRevision=CHANGED)).encode()
+    env.child.reply = changing
+    assert env.resolve() == REFUSED and generations(env) == []
+    assert 'github-broker: read_token: the policy changed during token.read; its token is not used' in messages(caplog)
+    env.child.reply = None  # The next call measures the new policy and mints for it.
+    assert hosts_token(env.resolve()) == TOKEN and len(env.child.calls) == 2
+
+
+def test_a_token_checked_against_another_policy_is_not_used(env):
+    env.child.reply = token_answer(policyRevision=CHANGED)
+    assert env.resolve() == REFUSED and generations(env) == []
+
+
+def test_a_failed_mint_fails_closed(env):
     env.child.reply = lambda request: REFUSAL
-    env.resolver('s')
-    assert hosts_token(env.hosts) == TOKEN and len(env.child.calls) == 1
-    env.shared.policy = 'policy-2'  # token.read or a repository removed from the policy
-    env.resolver('s')
-    assert hosts_token(env.hosts) == PLACEHOLDER and len(env.child.calls) == 2
+    assert env.resolve() == REFUSED and generations(env) == []
 
 
-def test_a_failed_mint_fails_closed_with_the_placeholder(env):
-    env.child.reply = lambda request: REFUSAL
-    assert env.resolver('s')['GH_CONFIG_DIR'] == str(env.directory)
-    assert hosts_token(env.hosts) == PLACEHOLDER
+def test_a_mint_that_raises_fails_closed_and_names_only_the_exception_type(env, caplog):
+    caplog.set_level(logging.WARNING)
 
-
-def test_a_mint_that_raises_fails_closed(env):
     def boom(request):
         raise RuntimeError(TOKEN)
     env.child.reply = boom
-    assert env.resolver('s')['GH_CONFIG_DIR'] == str(env.directory)
-    assert hosts_token(env.hosts) == PLACEHOLDER
+    assert env.resolve() == REFUSED
+    assert messages(caplog) == ['github-broker: read_token: token.read failed (RuntimeError)']
 
 
 def test_expiry_and_the_next_attempt_count_from_after_a_slow_mint(env):
@@ -239,88 +305,97 @@ def test_expiry_and_the_next_attempt_count_from_after_a_slow_mint(env):
         env.clock.now = NOW + 3600  # The mint outlasted the token it brought.
         return 0, json.dumps(answer(request)).encode()
     env.child.reply = slow
-    env.resolver('s')
-    assert hosts_token(env.hosts) == PLACEHOLDER and len(env.child.calls) == 1
+    assert env.resolve() == REFUSED and len(env.child.calls) == 1
     env.child.reply = None
     env.clock.now = NOW + 3600 + RETRY - 1
-    env.resolver('s')
+    env.resolve()
     assert len(env.child.calls) == 1
     env.clock.now = NOW + 3600 + RETRY
-    env.resolver('s')
-    assert len(env.child.calls) == 2
-
-
-def test_a_token_that_expires_while_the_broker_answers_is_no_token(env):
-    def late(request):
-        env.clock.now = NOW + 7200
-        return 0, json.dumps(answer(request, expiresAt=iso(NOW + 3600))).encode()
-    env.child.reply = late
-    env.resolver('s')
-    assert hosts_token(env.hosts) == PLACEHOLDER
+    env.child.reply = token_answer(expiresAt=iso(NOW + 9000))
+    assert hosts_token(env.resolve()) == TOKEN and len(env.child.calls) == 2
 
 
 def test_changed_settings_drop_the_cached_token(env):
-    env.resolver('s')
+    first = env.resolve()
     env.child.reply = lambda request: (0, json.dumps(answer(request, 'codex', token='ghs_other')).encode())
     env.settings['identity'] = 'codex'
-    env.resolver('s')
-    assert hosts_token(env.hosts) == 'ghs_other' and len(env.child.calls) == 2
+    second = env.resolve()
+    assert second != first and hosts_token(second) == 'ghs_other' and len(env.child.calls) == 2
     env.settings['identity'] = 'none'
     env.settings['read_token'] = True
-    env.resolver('s')
-    assert hosts_token(env.hosts) == PLACEHOLDER and len(env.child.calls) == 2
+    assert env.resolve() == REFUSED and len(env.child.calls) == 2
+
+
+def test_expired_generations_lose_their_token_and_keep_their_directory(env, caplog):
+    caplog.set_level(logging.WARNING)
+    first = Path(env.resolve())
+    env.clock.now = NOW + 3600 - REFRESH
+    env.child.reply = token_answer(token='ghs_next', expiresAt=iso(NOW + 7200))
+    second = Path(env.resolve())
+    env.clock.now = NOW + 3600 + RETIRE - 1
+    env.resolve()
+    assert hosts_token(first) == TOKEN
+    env.clock.now = NOW + 3600 + RETIRE
+    assert env.resolve() == str(second)
+    # A child still pointed at the first generation gets HTTP 401, never the keyring.
+    assert hosts_token(first) == PLACEHOLDER and (first / 'config.yml').read_bytes() == read_token.CONFIG
+    assert hosts_token(second) == 'ghs_next' and stored(env)['live'] == {second.name: NOW + 7200}
+    # The current generation too, once it expired without a new one; a removed one is only noted.
+    env.child.reply = lambda request: TRANSPORT
+    shutil.rmtree(second)
+    env.clock.now = NOW + 7200 + RETIRE
+    assert env.resolve() == REFUSED
+    assert stored(env)['live'] == {} and stored(env)['current'] is None
+    assert f'github-broker: read_token: {second.name} keeps its expired token (FileNotFoundError)' in messages(caplog)
 
 
 def test_the_token_is_never_logged(env, caplog):
     caplog.set_level(logging.DEBUG)
-    env.resolver('s')
+    env.resolve()
     env.child.reply = lambda request: (_ for _ in ()).throw(RuntimeError(TOKEN))
     env.clock.now = NOW + 3600
-    env.resolver('s')
-    assert TOKEN not in caplog.text and caplog.records == []
+    env.resolve()
+    assert caplog.records and TOKEN not in caplog.text
 
 
-@pytest.mark.real_acl
-def test_processes_share_one_token_and_never_mint_twice_at_once(env):
-    """Two resolvers stand for two Hermes processes of one profile: the second waits and takes the first's token."""
-    entered, release = threading.Event(), threading.Event()
+def test_two_processes_share_one_mint_through_the_lock(tmp_path, broker):
+    """Two OS processes of one profile: the second waits for the lock while the first mints, then takes its token."""
+    home, marks = tmp_path / 'profile', tmp_path / 'marks'
+    home.mkdir()
+    marks.mkdir()
 
-    def held(request):
-        entered.set()
-        release.wait(30)
-        return 0, json.dumps(answer(request)).encode()
-    env.child.reply = held
-    other, results = env.make(), []
-    first = threading.Thread(target=lambda: results.append(env.resolver('a')))
-    first.start()
-    assert entered.wait(30)
-    second = threading.Thread(target=lambda: results.append(other('b')))
-    second.start()
-    second.join(0.2)
-    assert second.is_alive()  # Held by the lock while the first mints.
-    release.set()
-    first.join(30)
-    second.join(30)
-    assert [result['GH_CONFIG_DIR'] for result in results] == [str(env.directory)] * 2
-    assert len(env.child.calls) == 1 and hosts_token(env.hosts) == TOKEN
+    def start():
+        return subprocess.Popen([sys.executable, str(WORKER), str(home), str(broker), str(marks), POLICY, '3'],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    first = start()
+    deadline = time.monotonic() + 30
+    while not list(marks.iterdir()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert list(marks.iterdir()), first.communicate()
+    second = start()
+    time.sleep(1)
+    assert second.poll() is None  # Held by the lock while the first mints.
+    outputs = [process.communicate(timeout=60) for process in (first, second)]
+    assert [process.returncode for process in (first, second)] == [0, 0], outputs
+    results = [json.loads(stdout)['GH_CONFIG_DIR'] for stdout, _stderr in outputs]
+    assert results[0] == results[1] and Path(results[0]).parent == home / DIRECTORY
+    assert len(list(marks.iterdir())) == 1 and hosts_token(results[0]) == TOKEN
 
 
-def test_a_process_with_an_older_view_never_writes_its_token_over_a_refusal(env):
-    env.resolver('s')
+def test_a_process_with_an_older_view_never_hands_out_a_token_over_a_refusal(env):
+    env.resolve()
     other = env.make()
-    env.shared.policy = 'policy-2'
+    env.child.policy = CHANGED
     env.child.reply = lambda request: REFUSAL
-    other('s')
-    assert hosts_token(env.hosts) == PLACEHOLDER and len(env.child.calls) == 2
-    env.resolver('s')  # Reads the shared state: the refusal stands until its retry time.
-    assert hosts_token(env.hosts) == PLACEHOLDER and len(env.child.calls) == 2
+    assert other('s')['GH_CONFIG_DIR'] == REFUSED and len(env.child.calls) == 2
+    assert env.resolve() == REFUSED and len(env.child.calls) == 2  # The refusal stands until its retry time.
 
 
 @pytest.mark.parametrize('edit', [
     {'ok': False}, {'operationId': str(uuid.uuid4())}, {'operation': 'identity'}, {'runtime': 'codex'},
     {'repositories': 'example/project'}, {'token': 'ghs bad'}, {'token': ''}, {'token': 7}, {'expiresAt': 7},
     {'expiresAt': '2026-12-15 10:00:00Z'}, {'expiresAt': '2026-13-15T10:00:00Z'}, {'expiresAt': iso(NOW)},
-    {'extra': 1},
+    {'policyRevision': 'abc'}, {'policyRevision': POLICY.upper()}, {'policyRevision': None}, {'extra': 1},
 ])
 def test_an_inconsistent_answer_is_no_token(edit):
     request = {'operationId': str(uuid.uuid4()), 'operation': 'token.read'}
@@ -329,7 +404,7 @@ def test_an_inconsistent_answer_is_no_token(edit):
 
 @pytest.mark.parametrize('error, expected', [
     ('policy-invalid', DENIED), ('policy-disabled', DENIED), ('auth-refused', DENIED), ('key-access-denied', DENIED),
-    ('transport-failed', None), ('broker-timeout', None), (7, None),
+    ('provider-refused', DENIED), ('transport-failed', None), ('broker-timeout', None), (7, None), (['x'], None),
 ])
 def test_a_broker_refusal_is_told_apart_from_a_transport_failure(error, expected):
     request = {'operationId': str(uuid.uuid4()), 'operation': 'token.read'}
@@ -340,7 +415,7 @@ def test_a_broker_refusal_is_told_apart_from_a_transport_failure(error, expected
 def test_a_token_answer_needs_exit_zero_and_one_json_object():
     request = {'operationId': str(uuid.uuid4()), 'operation': 'token.read'}
     good = json.dumps(answer(request)).encode()
-    assert read_token.parse(good, 0, request, 'claude', NOW) == (TOKEN, NOW + 3600)
+    assert read_token.parse(good, 0, request, 'claude', NOW) == (TOKEN, NOW + 3600, POLICY)
     assert read_token.parse(good, 1, request, 'claude', NOW) is None
     for stdout in (b'[]', b'{', b'\xff', b'null'):
         assert read_token.parse(stdout, 0, request, 'claude', NOW) is None
@@ -359,31 +434,36 @@ def test_mint_without_an_entrypoint_starts_nothing(config, tmp_path, child):
     assert child.calls == []
 
 
-@pytest.mark.parametrize('error', [runner.ChildFailed('broker-timeout'), OSError('unavailable')])
-def test_mint_maps_a_failed_child_to_no_answer(config, broker, monkeypatch, error):
+@pytest.mark.parametrize('error, logged', [(runner.ChildFailed('broker-timeout'), 'broker-timeout'),
+                                           (OSError('unavailable'), 'OSError')])
+def test_mint_maps_a_failed_child_to_no_answer(config, broker, monkeypatch, caplog, error, logged):
     def run(*_args):
         raise error
     monkeypatch.setattr(runner, 'run_child', run)
     assert read_token.mint(runner.settings(config(values(broker))), Clock()) is None
+    assert messages(caplog) == [f'github-broker: read_token: token.read gave no answer ({logged})']
 
 
-def test_private_refuses_files_links_and_foreign_owners_and_narrows_wide_modes(tmp_path, monkeypatch):
+def test_private_refuses_files_links_and_foreign_owners_and_sets_exactly_0700(tmp_path, monkeypatch):
     directory = tmp_path / 'gh'
     directory.mkdir(mode=0o755)
     os.chmod(directory, 0o755)
     info = os.lstat(directory)
     key = (info.st_dev, info.st_ino)
     monkeypatch.setattr(os, 'geteuid', lambda: info.st_uid + 1, raising=False)
-    assert read_token.private(directory, windows=False) is None
+    with pytest.raises(Refused, match='^gh belongs to another account$'):
+        read_token.private(directory, windows=False)
     monkeypatch.setattr(os, 'geteuid', lambda: info.st_uid, raising=False)
     assert read_token.private(directory, windows=False) == key
     if os.name != 'nt':
         assert stat.S_IMODE(os.lstat(directory).st_mode) == 0o700
     file = tmp_path / 'file'
     file.write_text('')
-    assert read_token.private(file, windows=False) is None
+    with pytest.raises(Refused, match='^file is no real directory$'):
+        read_token.private(file, windows=False)
     monkeypatch.setattr(read_token, 'reparse', lambda info: True)
-    assert read_token.private(directory, windows=False) is None
+    with pytest.raises(Refused):
+        read_token.private(directory, windows=False)
 
 
 def test_private_restricts_a_windows_directory_once_per_identity(tmp_path, monkeypatch):
@@ -391,12 +471,10 @@ def test_private_restricts_a_windows_directory_once_per_identity(tmp_path, monke
     directory.mkdir()
     info = os.lstat(directory)
     key, calls = (info.st_dev, info.st_ino), []
-    monkeypatch.setattr(read_token, 'restrict', lambda path: calls.append(path) or len(calls) == 1)
+    monkeypatch.setattr(read_token, 'restrict', calls.append)
     assert read_token.private(directory, windows=True) == key
-    assert read_token.private(directory, windows=True, restricted=key) == key
+    assert read_token.private(directory, windows=True, restricted={key}) == key
     assert calls == [directory]
-    assert read_token.private(directory, windows=True, restricted=(0, 0)) is None
-    assert calls == [directory, directory]
 
 
 def test_a_windows_reparse_point_is_told_by_its_attribute():
@@ -405,14 +483,18 @@ def test_a_windows_reparse_point_is_told_by_its_attribute():
     assert read_token.reparse(SimpleNamespace()) is False
 
 
-@pytest.mark.parametrize('outcome, expected', [
-    (SimpleNamespace(returncode=0, stdout='ok', stderr=''), True),
-    (SimpleNamespace(returncode=1, stdout='refused', stderr=''), False),
-    (SimpleNamespace(returncode=0, stdout='ok', stderr='warning'), False),
-    (OSError('no powershell'), False),
-    (subprocess.TimeoutExpired('powershell', 60), False),
+@pytest.mark.parametrize('outcome, reason', [
+    (SimpleNamespace(returncode=0, stdout='ok', stderr=''), None),
+    (SimpleNamespace(returncode=1, stdout='refused:owner', stderr=''), 'gh: ACL refused:owner (exit 1)'),
+    (SimpleNamespace(returncode=1, stdout='refused:System.UnauthorizedAccessException:-2147024891', stderr=''),
+     'gh: ACL refused:System.UnauthorizedAccessException:-2147024891 (exit 1)'),
+    (SimpleNamespace(returncode=1, stdout=r'refused:C:\Users\someone', stderr=''),
+     'gh: ACL an unexpected answer (exit 1)'),
+    (SimpleNamespace(returncode=0, stdout='ok', stderr='warning'), 'gh: ACL an unexpected answer (exit 0)'),
+    (OSError('no powershell'), 'the ACL script did not run (OSError)'),
+    (subprocess.TimeoutExpired('powershell', 60), 'the ACL script did not run (TimeoutExpired)'),
 ])
-def test_restrict_runs_the_fixed_script_by_absolute_path(monkeypatch, tmp_path, outcome, expected):
+def test_restrict_runs_the_fixed_script_and_names_why_it_refused(monkeypatch, tmp_path, outcome, reason):
     calls = []
 
     def run(argv, **kwargs):
@@ -421,12 +503,18 @@ def test_restrict_runs_the_fixed_script_by_absolute_path(monkeypatch, tmp_path, 
             raise outcome
         return outcome
     monkeypatch.setattr(subprocess, 'run', run)
-    assert read_token.restrict(tmp_path) is expected
+    directory = tmp_path / 'gh'
+    if reason is None:
+        assert read_token.restrict(directory) is None
+    else:
+        with pytest.raises(Refused) as refused:
+            read_token.restrict(directory)
+        assert str(refused.value) == reason
     [(argv, kwargs)] = calls
     assert argv == [read_token.POWERSHELL, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
                     read_token.RESTRICT_SCRIPT]
     assert argv[0] == 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
-    assert kwargs['input'] == str(tmp_path) and set(kwargs['env']) == {'SystemRoot', 'WINDIR', 'PSModulePath'}
+    assert kwargs['input'] == str(directory) and set(kwargs['env']) == {'SystemRoot', 'WINDIR', 'PSModulePath'}
 
 
 def stat_of(path: Path, **edit):
@@ -438,6 +526,8 @@ def stat_of(path: Path, **edit):
 @pytest.mark.parametrize('edit, windows, readable', [
     ({'st_mode': stat.S_IFREG | 0o600}, False, True),
     ({'st_mode': stat.S_IFREG | 0o640}, False, False),
+    ({'st_mode': stat.S_IFREG | 0o400}, False, False),
+    ({'st_mode': stat.S_IFREG | 0o700}, False, False),
     ({'st_mode': stat.S_IFREG | 0o600, 'st_uid': -5}, False, False),
     ({'st_mode': stat.S_IFREG | 0o644}, True, True),
     ({'st_mode': stat.S_IFREG | 0o600, 'st_nlink': 2}, True, False),
@@ -453,8 +543,16 @@ def test_verified_reads_only_a_private_regular_file(tmp_path, monkeypatch, edit,
     assert read_token.verified(path, windows) == (b'content' if readable else None)
 
 
-def test_replace_writes_a_new_file_and_removes_its_temporary_file(tmp_path, monkeypatch):
+def test_replace_writes_a_new_0600_file_and_removes_its_temporary_file(tmp_path, monkeypatch):
     target = tmp_path / 'hosts.yml'
+    if os.name != 'nt':
+        monkeypatch.setattr(os, 'umask', os.umask)
+        previous = os.umask(0o777)  # Even a umask that would leave no permission.
+        try:
+            read_token.replace(target, b'one')
+        finally:
+            os.umask(previous)
+        assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
     read_token.replace(target, b'one')
     before = os.stat(target)
     read_token.replace(target, b'one')
@@ -484,26 +582,36 @@ def test_the_lock_is_taken_and_released_with_the_platform_call(tmp_path, monkeyp
     assert (tmp_path / read_token.LOCK).exists()
 
 
-def test_a_lock_that_cannot_be_taken_is_no_publication(env, monkeypatch):
+def test_a_lock_that_cannot_be_taken_is_no_publication(env, monkeypatch, caplog):
     monkeypatch.setattr(read_token, 'lock', refuse)
-    assert env.resolver('s')['GH_CONFIG_DIR'] == REFUSED
+    assert env.resolve() == REFUSED
     assert env.child.calls == []
+    assert messages(caplog) == ['github-broker: read_token: publication failed (PermissionError)']
 
 
-def test_load_takes_only_a_state_that_document_wrote(tmp_path, monkeypatch):
-    path = tmp_path / 'hosts.yml'
+def test_load_takes_only_a_state_that_the_resolver_stored(tmp_path, monkeypatch):
+    path = tmp_path / 'state.json'
     assert read_token.load(path) is None  # No file yet.
-    state = {'token': TOKEN, 'expires': NOW, 'retry': 0.0, 'revision': 'r'}
-    monkeypatch.setattr(read_token, 'verified', lambda _path, _windows=False: read_token.document(**state))
+    name = 'g-' + '0' * 32
+    state = {'current': name, 'live': {name: NOW}, 'retry': 0.0, 'revision': 'r'}
+
+    def holding(data):
+        monkeypatch.setattr(read_token, 'verified', lambda _path, _windows=False: data)
+    holding(json.dumps(state).encode())
     assert read_token.load(path) == state
-    header = read_token.HEADER
-    for data in (b'', b'github.com:\n', f'{header}[]\n'.encode(), f'{header}{{"token": null}}\n'.encode(),
-                 read_token.document(**state) + b'\n', read_token.document(**{**state, 'token': 'ghs bad'}),
-                 read_token.document(**{**state, 'token': 7}), read_token.document(**{**state, 'expires': 5}),
-                 read_token.document(**{**state, 'retry': float('nan')}), b'\xff\n'):
-        monkeypatch.setattr(read_token, 'verified', lambda _path, _windows=False, data=data: data)
-        assert read_token.load(path) is None
-    monkeypatch.setattr(read_token, 'verified', lambda _path, _windows=False: None)
+    for edit in ({'current': None}, {'live': {}, 'current': None}):
+        holding(json.dumps({**state, **edit}).encode())
+        assert read_token.load(path) == {**state, **edit}
+    for data in (b'', b'[]', b'\xff', json.dumps({**state, 'extra': 1}), json.dumps({**state, 'revision': 7}),
+                 json.dumps({**state, 'retry': 5}), json.dumps({**state, 'live': []}),
+                 json.dumps({**state, 'live': {'../hosts': NOW}, 'current': None}),
+                 json.dumps({**state, 'live': {name: 'soon'}}), json.dumps({**state, 'current': 'g-' + '1' * 32}),
+                 json.dumps({**state, 'current': [name]}), json.dumps({key: state[key] for key in ('live', 'retry')})):
+        holding(data.encode() if isinstance(data, str) else data)
+        assert read_token.load(path) is None, data
+    holding(None)
+    assert read_token.load(path) is None
+    holding(json.dumps(state).replace('0.0', 'NaN').encode())
     assert read_token.load(path) is None
 
 
@@ -514,58 +622,118 @@ def test_nothing_is_written_through_a_link_and_gh_gets_the_refused_path(env, tmp
         env.directory.symlink_to(target, target_is_directory=True)
     except OSError:  # Windows without the symlink privilege: a junction stands in for the link.
         subprocess.run(['cmd', '/c', 'mklink', '/J', str(env.directory), str(target)], check=True, capture_output=True)
-    assert env.resolver('s')['GH_CONFIG_DIR'] == REFUSED
+    assert env.resolve() == REFUSED
     assert list(target.iterdir()) == [] and env.child.calls == []
 
 
 def test_a_directory_that_cannot_be_created_gets_the_refused_path(env):
     env.home.rmdir()
     env.home.write_text('')
-    assert env.resolver('s')['GH_CONFIG_DIR'] == REFUSED
+    assert env.resolve() == REFUSED
     assert env.home.read_text() == ''
 
 
-def test_a_first_publication_that_fails_gets_the_refused_path(env, monkeypatch):
+def test_nothing_is_handed_out_when_no_file_can_be_written(env, monkeypatch, caplog):
     monkeypatch.setattr(os, 'replace', refuse)
-    assert env.resolver('s')['GH_CONFIG_DIR'] == REFUSED
-    assert not env.hosts.exists()
+    assert env.resolve() == REFUSED
+    assert generations(env) == [] and not (env.directory / read_token.STATE).exists()
+    assert messages(caplog) == ['github-broker: read_token: publication failed (PermissionError)']
 
 
-def test_a_failed_identity_change_never_leaves_the_old_identity_selected(env, monkeypatch):
-    env.resolver('s')
-    assert hosts_token(env.hosts) == TOKEN
+def test_a_generation_that_cannot_be_written_leaves_nothing_behind_and_waits_to_mint_again(env, monkeypatch, caplog):
+    def unwritable(_token):
+        raise OSError('disk full')
+    monkeypatch.setattr(read_token, 'hosts', unwritable)
+    assert env.resolve() == REFUSED and env.resolve() == REFUSED
+    assert generations(env) == [] and stored(env)['current'] is None and len(env.child.calls) == 1
+    assert messages(caplog) == ['github-broker: read_token: publication failed (OSError)']
+
+
+def test_a_failed_identity_change_never_hands_out_the_old_identity(env, monkeypatch):
+    first = env.resolve()
     env.settings['identity'] = 'codex'
     monkeypatch.setattr(os, 'replace', refuse)
-    assert env.resolver('s')['GH_CONFIG_DIR'] == REFUSED  # The directory still names the claude token.
-    assert hosts_token(env.hosts) == TOKEN
+    assert env.resolve() == REFUSED
+    assert hosts_token(first) == TOKEN
 
 
-def test_a_publication_that_does_not_read_back_gets_the_refused_path(env, monkeypatch):
-    original = read_token.verified
-    monkeypatch.setattr(read_token, 'verified', lambda path, windows: original(path, windows) + b'#')
-    assert env.resolver('s')['GH_CONFIG_DIR'] == REFUSED
+@pytest.mark.parametrize('damage', [
+    lambda generation: (generation / 'hosts.yml').write_text('github.com:\n', encoding='utf-8'),
+    lambda generation: (generation / 'config.yml').unlink(),
+    lambda generation: shutil.rmtree(generation),
+])
+def test_a_generation_that_does_not_read_back_is_never_handed_out_again(env, caplog, damage):
+    caplog.set_level(logging.WARNING)
+    generation = Path(env.resolve())
+    damage(generation)
+    assert env.resolve() == REFUSED
+    assert stored(env)['current'] is None and env.resolve() == REFUSED and len(env.child.calls) == 1
+    assert len(caplog.records) == 1 and TOKEN not in caplog.text
+    env.clock.now = NOW + RETRY
+    replacement = env.resolve()
+    assert replacement != str(generation) and hosts_token(replacement) == TOKEN
 
 
-def test_a_directory_swapped_during_publication_gets_the_refused_path(env, monkeypatch):
-    original, calls = read_token.private, []
-
-    def swapped(directory, windows, restricted):
-        calls.append(restricted)
-        return original(directory, windows, restricted) if len(calls) == 1 else (0, 0)
-    monkeypatch.setattr(read_token, 'private', swapped)
-    assert env.resolver('s')['GH_CONFIG_DIR'] == REFUSED
-
-
-def test_a_foreign_directory_gets_the_refused_path(env, monkeypatch):
-    env.directory.mkdir()
-    monkeypatch.setattr(read_token, 'private', lambda *_args: None)
-    assert env.resolver('s')['GH_CONFIG_DIR'] == REFUSED
+def test_a_foreign_directory_gets_the_refused_path(env, monkeypatch, caplog):
+    def foreign(directory, *_args):
+        raise Refused(f'{directory.name} belongs to another account')
+    monkeypatch.setattr(read_token, 'private', foreign)
+    assert env.resolve() == REFUSED
     assert env.child.calls == []
+    assert messages(caplog) == ['github-broker: read_token: github-broker-gh belongs to another account']
 
 
-def gh(config_dir: str, *args: str) -> subprocess.CompletedProcess:
+def windows_resolver(env, monkeypatch, restrict):
+    """The resolver on its Windows path (ACL script `restrict`), the platform lock taken as held."""
+    monkeypatch.setattr(read_token, 'restrict', restrict)
+    monkeypatch.setattr(read_token, 'lock', lambda _descriptor, _windows: lambda: None)
+    return SessionEnv(env.resolver._get_config, home=lambda: env.home, clock=env.clock,
+                      policy=lambda: env.child.policy, windows=True)
+
+
+def test_windows_checks_every_directory_once_and_hands_out_its_generation(env, monkeypatch):
+    checked = []
+    resolver = windows_resolver(env, monkeypatch, checked.append)
+    generation = resolver('s')['GH_CONFIG_DIR']
+    assert hosts_token(generation) == TOKEN and resolver('s')['GH_CONFIG_DIR'] == generation
+    assert checked == [env.directory, Path(generation)]
+
+
+def test_a_generation_refused_by_its_acl_check_is_not_handed_out(env, monkeypatch, caplog):
+    def refused(directory):
+        if directory.name.startswith('g-'):
+            raise Refused(f'{directory.name}: ACL refused:file-rule (exit 1)')
+    resolver = windows_resolver(env, monkeypatch, refused)
+    assert resolver('s')['GH_CONFIG_DIR'] == REFUSED
+    [message] = messages(caplog)
+    assert re.fullmatch(r'github-broker: read_token: g-[0-9a-f]{32}: ACL refused:file-rule \(exit 1\)', message)
+
+
+def broken_settings(key, default=None):
+    raise RuntimeError(TOKEN)
+
+
+def claude_settings(key, default=None):
+    return 'claude' if key == 'identity' else default
+
+
+@pytest.mark.parametrize('get_config, home, logged', [
+    (broken_settings, Path, 'reading the settings failed (RuntimeError)'),
+    (claude_settings, refuse, 'finding the profile home failed (PermissionError)'),
+])
+def test_a_failure_before_the_publication_still_fails_closed(caplog, child, get_config, home, logged):
+    result = SessionEnv(get_config, home=home)('s')
+    assert result == {'GH_CONFIG_DIR': REFUSED, **dict.fromkeys(read_token.UNSET)}
+    assert messages(caplog) == [f'github-broker: read_token: {logged}'] and child.calls == []
+
+
+def gh(config_dir: str, *args: str, home=None) -> subprocess.CompletedProcess:
     process_env = {key: value for key, value in os.environ.items()
                    if key not in ('GH_TOKEN', 'GITHUB_TOKEN', *read_token.UNSET)}
+    if home is not None:  # An account with no gh login and no keyring service of its own.
+        process_env.update({name: str(home) for name in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA',
+                                                         'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME')})
+        process_env.pop('DBUS_SESSION_BUS_ADDRESS', None)
     child_env = {**process_env, 'GH_CONFIG_DIR': config_dir, 'GH_NO_UPDATE_NOTIFIER': '1'}
     return subprocess.run([shutil.which('gh'), *args], env=child_env, capture_output=True, text=True, timeout=60,
                           check=False)
@@ -573,15 +741,13 @@ def gh(config_dir: str, *args: str) -> subprocess.CompletedProcess:
 
 @pytest.mark.real_acl
 def test_gh_reads_the_published_token_and_never_falls_through(env, tmp_path):
-    """The real gh (on PATH; GitHub runners have it) resolves the published token, and the placeholder when there is none."""
-    def gh_token():
-        result = gh(env.resolver('s')['GH_CONFIG_DIR'], 'auth', 'token', '--hostname', 'github.com')
-        assert result.returncode == 0
-        return result.stdout.strip()
-    assert gh_token() == TOKEN
+    """The real gh (on PATH; GitHub runners have it) resolves the published token, and nothing once it is refused."""
+    result = gh(env.resolve(), 'auth', 'token', '--hostname', 'github.com')
+    assert result.returncode == 0 and result.stdout.strip() == TOKEN
     env.clock.now = NOW + 3600
     env.child.reply = lambda request: REFUSAL
-    assert gh_token() == PLACEHOLDER
+    result = gh(env.resolve(), 'auth', 'token', '--hostname', 'github.com')
+    assert result.returncode != 0 and result.stdout == ''
 
 
 def test_gh_cannot_start_with_the_refused_path(tmp_path):
@@ -591,4 +757,69 @@ def test_gh_cannot_start_with_the_refused_path(tmp_path):
     assert gh(str(empty), 'config', 'get', 'git_protocol').returncode == 0
     for args in (('config', 'get', 'git_protocol'), ('auth', 'token', '--hostname', 'github.com')):
         result = gh(REFUSED, *args)
+        assert result.returncode != 0 and result.stdout == ''
+
+
+KEYRING = 'operator-keyring-login'
+
+
+def gh_credential(environment: dict):
+    """The github.com token gh would choose (cli/cli ActiveToken): GH_TOKEN or GITHUB_TOKEN, then hosts.yml in
+    GH_CONFIG_DIR, then the keyring. A configuration file that is missing counts as empty, as in gh; one that
+    cannot be read for another reason stops gh (None)."""
+    token = environment.get('GH_TOKEN') or environment.get('GITHUB_TOKEN')
+    if token or not environment.get('GH_CONFIG_DIR'):
+        return token or KEYRING
+    texts = []
+    for name in ('config.yml', 'hosts.yml'):
+        try:
+            texts.append((Path(environment['GH_CONFIG_DIR']) / name).read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            texts.append('')
+        except OSError:
+            return None
+    match = re.search(r'oauth_token: "([^"]+)"', texts[1])
+    return match.group(1) if match else KEYRING
+
+
+def test_the_gh_model_falls_back_exactly_where_gh_does(tmp_path):
+    assert gh_credential({}) == KEYRING
+    assert gh_credential({'GH_CONFIG_DIR': str(tmp_path / 'missing')}) == KEYRING
+    assert gh_credential({'GH_CONFIG_DIR': str(tmp_path), 'GH_TOKEN': 'ghs_env'}) == 'ghs_env'
+    assert gh_credential({'GH_CONFIG_DIR': REFUSED}) is None
+
+
+def broken_publication(monkeypatch, env, failure):
+    if failure == 'write':
+        monkeypatch.setattr(os, 'replace', refuse)
+    elif failure == 'acl':
+        def acl(directory):
+            raise Refused(f'{directory.name}: ACL refused:owner (exit 1)')
+        return windows_resolver(env, monkeypatch, acl)
+    elif failure == 'lock':
+        monkeypatch.setattr(read_token, 'lock', refuse)
+    elif failure == 'mint':
+        env.child.reply = lambda request: (_ for _ in ()).throw(RuntimeError('broker'))
+    else:
+        monkeypatch.setattr(read_token, 'verified', lambda *_args: None)
+    return env.resolver
+
+
+@pytest.mark.parametrize('failure, logged', [
+    ('write', r'publication failed \(PermissionError\)'), ('acl', r'github-broker-gh: ACL refused:owner \(exit 1\)'),
+    ('lock', r'publication failed \(PermissionError\)'), ('mint', r'token\.read failed \(RuntimeError\)'),
+    ('read-back', r'g-[0-9a-f]{32} does not read back'),
+])
+def test_a_failed_publication_reaches_no_credential_end_to_end(env, monkeypatch, tmp_path, caplog, failure, logged):
+    """An injected failure flows through the resolver into gh's choice of credential: none, never the keyring."""
+    resolver = broken_publication(monkeypatch, env, failure)
+    session = {'GH_TOKEN': None, 'GITHUB_TOKEN': None, **resolver('s')}  # Hermes strips both tokens.
+    environment = {key: value for key, value in session.items() if value is not None}
+    assert environment == {'GH_CONFIG_DIR': REFUSED}
+    assert gh_credential(environment) is None
+    assert any(re.fullmatch(f'github-broker: read_token: {logged}', message) for message in messages(caplog))
+    if shutil.which('gh'):
+        account = tmp_path / 'account'
+        account.mkdir()
+        result = gh(environment['GH_CONFIG_DIR'], 'auth', 'token', '--hostname', 'github.com', home=account)
         assert result.returncode != 0 and result.stdout == ''
