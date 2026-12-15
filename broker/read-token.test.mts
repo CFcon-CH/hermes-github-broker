@@ -5,7 +5,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID, verify } from 'node:crypto';
+import { createHash, randomUUID, verify } from 'node:crypto';
 import { run as claude } from './github-claude.mts';
 import { run as codex } from './github-codex.mts';
 import { run as qwen } from './github-qwen.mts';
@@ -59,7 +59,8 @@ const files = (dir:string):string[] => fs.readdirSync(dir,{recursive:true}).map(
 for (const runtime of RUNTIMES) test(`${runtime} entrypoint mints one read-only token for every policy repository and writes nothing`,async(t)=>{
   const dir=root(t,runtime), gh=github(runtime), before=files(dir), operationId=randomUUID();
   const result=await ENTRY[runtime](JSON.stringify({operationId:operationId.toUpperCase(),operation:'token.read'}),{root:dir,fetch:gh.fetch});
-  assert.deepEqual(Object.keys(result).sort(),['expiresAt','ok','operation','operationId','repositories','runtime','token']);
+  assert.deepEqual(Object.keys(result).sort(),['expiresAt','ok','operation','operationId','policyRevision','repositories','runtime','token']);
+  assert.equal(result.policyRevision,createHash('sha256').update(fs.readFileSync(path.join(dir,'policy.json'))).digest('hex'));
   assert.equal(result.ok,true);assert.equal(result.operation,'token.read');assert.equal(result.runtime,runtime);assert.equal(result.operationId,operationId);
   assert.equal(result.token,SECRET);assert.deepEqual(result.repositories,['example/project','example/docs']);
   assert.equal(new Date(String(result.expiresAt)).toISOString(),result.expiresAt);
@@ -116,6 +117,15 @@ const refusals:[string,(token:Record<string,any>)=>void][] = [
   ['a renamed repository',token=>{token.repositories[0].full_name='example/renamed';}],
   ['a private repository',token=>{token.repositories[1].private=true;}],
   ['a null repository',token=>{token.repositories[0]=null;}],
+  ['an unknown repository without a slug',token=>{token.repositories[1]={id:57,private:false};}],
+  ['a repository without its slug',token=>{delete token.repositories[1].full_name;}],
+  ['a repository listed by slug only',token=>{delete token.repositories[1].id;}],
+  ['a repository whose slug differs in case',token=>{token.repositories[0].full_name='Example/Project';}],
+  ['a repeated repository in place of another',token=>{token.repositories[1]={...token.repositories[0],full_name:'example/project'};}],
+  ['a repository reported internal',token=>{token.repositories[0].visibility='internal';}],
+  ['a repository reported private by visibility only',token=>{token.repositories[1].visibility='private';}],
+  ['a repository without its private flag',token=>{delete token.repositories[0].private;}],
+  ['a repository that is no object',token=>{token.repositories[0]=55;}],
   ['a malformed token',token=>{token.token='ghs bad';}],
   ['an expiring token',token=>{token.expires_at=new Date(Date.now()+1000).toISOString();}],
 ];
@@ -135,11 +145,49 @@ test('token.read refuses an installation or App that is not the policy\'s',async
   }
 });
 
-test('token.read without the selected key is key-access-denied, and a refused answer is transport-failed',async(t)=>{
+test('token.read lists a repository that GitHub reports public',async(t)=>{
+  const dir=root(t,'claude'), gh=github('claude',token=>{token.repositories[0].visibility='public';});
+  assert.equal((await claude(request(),{root:dir,fetch:gh.fetch})).ok,true);
+});
+
+test('token.read without the selected key is key-access-denied',async(t)=>{
   const dir=root(t,'claude');fs.rmSync(path.join(dir,'keys','synthetic0.pem'));
   assert.equal((await claude(request(),{root:dir,fetch:github('claude').fetch})).error,'key-access-denied');
-  const other=root(t,'claude'), failing:typeof fetch=async()=>Response.json({message:'synthetic'},{status:500});
-  assert.deepEqual(await claude(request(),{root:other,fetch:failing}),{ok:false,error:'transport-failed'});
+});
+
+// GitHub's refusal of the mint (no access, not found, any unexpected answer) drops a cached token in the
+// plugin; only a failure that may pass (network, timeout, rate limit, server error) keeps it.
+const failures:[string,typeof fetch,string][] = [
+  ['HTTP 401',async()=>Response.json({message:'synthetic'},{status:401}),'provider-refused'],
+  ['HTTP 403',async()=>Response.json({message:'synthetic'},{status:403}),'provider-refused'],
+  ['HTTP 404',async()=>Response.json({message:'synthetic'},{status:404}),'provider-refused'],
+  ['HTTP 422',async()=>Response.json({message:'synthetic'},{status:422}),'provider-refused'],
+  ['an answer that is no JSON',async()=>new Response('synthetic',{status:200}),'provider-refused'],
+  ['HTTP 429',async()=>Response.json({message:'synthetic'},{status:429}),'transport-failed'],
+  ['HTTP 500',async()=>Response.json({message:'synthetic'},{status:500}),'transport-failed'],
+  ['HTTP 503',async()=>Response.json({message:'synthetic'},{status:503}),'transport-failed'],
+  ['a network failure',async()=>{throw new TypeError('synthetic');},'transport-failed'],
+];
+for (const [name,failing,error] of failures) test(`token.read reports ${name} from GitHub as ${error}`,async(t)=>{
+  const dir=root(t,'claude');
+  assert.deepEqual(await claude(request(),{root:dir,fetch:failing}),{ok:false,error});
+});
+
+test('token.read reports a GitHub request that times out as transport-failed',async(t)=>{
+  const dir=root(t,'claude');
+  t.mock.timers.enable({apis:['setTimeout']});
+  // The transport's 15 s timer is set before the request starts: let it run out while GitHub never answers.
+  const hanging:typeof fetch=(_url,init)=>{
+    const aborted=new Promise<Response>((_resolve,reject)=>init!.signal!.addEventListener('abort',()=>reject(new DOMException('synthetic','AbortError'))));
+    t.mock.timers.tick(15000);
+    return aborted;
+  };
+  assert.deepEqual(await claude(request(),{root:dir,fetch:hanging}),{ok:false,error:'transport-failed'});
+});
+
+test('token.read keeps a refusal that is no transport failure',async(t)=>{
+  const dir=root(t,'claude'), gh=github('claude',()=>{},{app:{id:999}});
+  assert.deepEqual(await claude(request(),{root:dir,fetch:gh.fetch}),{ok:false,error:'auth-refused'});
 });
 
 test('token.read takes exactly an operationId; repository requests never parse as token.read',()=>{

@@ -12,7 +12,7 @@ export type Request = { operationId: string; repository: string; operation: Oper
   branch?: string; sha?: string; head?: string; base?: string; draft?: boolean; prNumber?: number; runId?: number; failedOnly?: boolean };
 // The fixed codes a receipt can carry. The plugin checks receipts against broker/receipt-codes.json,
 // which contract.test.mts holds equal to these lists (errors, reasons, details, causes beyond those, results).
-export const ERROR_CODES = ['invalid-request','label-required','policy-disabled','policy-invalid','key-access-denied','auth-refused','target-refused','transport-failed','verification-failed','operation-conflict','operation-busy','receipt-invalid','receipt-full','outcome-unknown','git-unavailable'] as const;
+export const ERROR_CODES = ['invalid-request','label-required','policy-disabled','policy-invalid','key-access-denied','auth-refused','target-refused','transport-failed','verification-failed','operation-conflict','operation-busy','receipt-invalid','receipt-full','outcome-unknown','git-unavailable','provider-refused'] as const;
 export type ErrorCode = typeof ERROR_CODES[number];
 /** Fixed target refusal reasons, without provider text. */
 export const REFUSAL_REASONS = ['default-branch','pull-list-incomplete','open-pull-request','pull-not-found','pull-not-closed','foreign-head','pull-head-mismatch',

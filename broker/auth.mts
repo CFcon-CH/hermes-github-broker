@@ -78,6 +78,19 @@ function repositoryPairs(identity:Identity):Map<number,string> {
   return slugs;
 }
 /**
+ * `listed` names every policy repository exactly once, each by its ID and exactly its policy
+ * slug, not private and, when GitHub reports a visibility, public; and no other repository.
+ */
+function listsExactly(listed:unknown, slugs:Map<number,string>):boolean {
+  if (!Array.isArray(listed) || listed.length !== slugs.size) return false;
+  const seen = new Set<unknown>();
+  return listed.every((entry:unknown) => {
+    const r = (entry ?? {}) as Answer, fresh = slugs.has(r.id as number) && !seen.has(r.id);
+    seen.add(r.id);
+    return fresh && r.full_name === slugs.get(r.id as number) && r.private === false && (r.visibility === undefined || r.visibility === 'public');
+  });
+}
+/**
  * One installation token with exactly `permissions` for every policy repository of the
  * identity, never the whole installation. The token must name its permissions and list
  * exactly those repositories, each public under its policy slug. Three requests: the
@@ -89,10 +102,8 @@ export async function authenticateRead(http:Http, key:Buffer, identity:Identity,
   checkInstallation(await http('GET',`/app/installations/${identity.installationId}`,signed), identity, permissions);
   const token = await http('POST',`/app/installations/${identity.installationId}/access_tokens`,signed,{repository_ids:[...slugs.keys()],permissions});
   const secret = checkToken(token, permissions, now, true);
-  const listed = token.repositories as Answer[] | undefined;
-  if (token.repository_selection !== 'selected' || !Array.isArray(listed) || listed.length !== slugs.size
-    || listed.some(r => !r || slugs.get(r.id as number) !== r.full_name || r.private !== false) || new Set(listed.map(r => r.id)).size !== slugs.size) fail('auth-refused');
-  return {token:secret, expiresAt:new Date(Date.parse(token.expires_at as string)).toISOString(), repositories:[...new Set(slugs.values())]};
+  if (token.repository_selection !== 'selected' || !listsExactly(token.repositories, slugs)) fail('auth-refused');
+  return {token:secret, expiresAt:new Date(Date.parse(token.expires_at as string)).toISOString(), repositories:[...slugs.values()]};
 }
 export async function authenticate(http:Http, key:Buffer, identity:Identity, repo:{slug:string;id:number}, now:number, permissions:Permissions=ISSUES_WRITE): Promise<string> {
   return (await authenticateRepository(http,key,identity,repo,now,permissions)).token;

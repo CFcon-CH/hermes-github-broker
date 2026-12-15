@@ -87,9 +87,14 @@ the read permissions above. A policy that names one repository ID under two slug
 one slug under two IDs, is `policy-invalid` before any request. It refuses (`auth-refused`) a token that does not name
 its permissions, names any other permission or level besides `metadata: read`, is
 not `repository_selection: selected`, or does not list exactly the policy's
-repositories, each public under its policy slug; and one valid for 15 s or less. It
+repositories (each policy ID exactly once, under exactly its policy slug, `private:
+false` and, when GitHub reports a `visibility`, `public`; no other entry); and one
+valid for 15 s or less. GitHub refusing a request (HTTP 401, 403, 404, any other
+4xx but 429, a redirect or a malformed answer) is `provider-refused`; only a
+network failure, a timeout, HTTP 429 or 5xx is `transport-failed`. It
 takes no lock and writes no receipt, grant or file. The answer is
-`{"ok":true,"operationId":…,"operation":"token.read","runtime":…,"token":…,"expiresAt":<ISO 8601>,"repositories":[<slugs>]}`;
+`{"ok":true,"operationId":…,"operation":"token.read","runtime":…,"token":…,"expiresAt":<ISO 8601>,"repositories":[<slugs>],"policyRevision":<SHA-256 hex>}`,
+`policyRevision` being the hash of the exact `policy.json` bytes it read and checked;
 installation tokens last about an hour. This token is the only secret the broker
 ever prints; the plugin puts it into the agent's `gh` configuration only (top-level
 README, "Read access for gh").
