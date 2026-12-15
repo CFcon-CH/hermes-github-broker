@@ -87,7 +87,9 @@ try {
   $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
   $wanted = New-Object Security.AccessControl.DirectorySecurity
   $wanted.SetSecurityDescriptorSddlForm("O:${me}D:P(A;OICI;FA;;;${me})", 'Owner, Access')
-  Set-Acl -LiteralPath $path -AclObject $wanted
+  # Not Set-Acl: it rewrites the whole descriptor, SACL included, and needs SeSecurityPrivilege, which a
+  # standard account lacks. SetAccessControl writes only the owner and access sections set above.
+  $item.SetAccessControl($wanted)
   $acl = Get-Acl -LiteralPath $path
   $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
   if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $me) { throw 'owner' }
@@ -216,7 +218,7 @@ def restrict(directory: Path) -> None:
     try:
         result = subprocess.run(
             [POWERSHELL, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', RESTRICT_SCRIPT],
-            input=str(directory), capture_output=True, text=True, timeout=60, check=False,
+            input=str(directory), capture_output=True, text=True, errors='replace', timeout=60, check=False,
             env={'SystemRoot': runner.SYSTEM_ROOT, 'WINDIR': runner.SYSTEM_ROOT,
                  'PSModulePath': runner.SYSTEM_ROOT + '\\System32\\WindowsPowerShell\\v1.0\\Modules'})
     except (OSError, subprocess.SubprocessError) as error:
