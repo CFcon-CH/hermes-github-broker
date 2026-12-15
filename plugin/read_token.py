@@ -1,4 +1,5 @@
-"""The agent's gh reads GitHub with this profile's read-only App installation token, never the operator's login.
+"""The agent's gh reads github.com with this profile's read-only App installation token instead of the
+operator's login, within the scope of the README (github.com, inside Hermes sessions, supported start paths).
 
 Hermes gives a session's subprocesses what a plugin's ``ctx.register_session_env`` resolver returns, but
 first strips every Tier 1 credential from it, GH_TOKEN and GITHUB_TOKEN included, and no env_passthrough
@@ -16,9 +17,11 @@ REFUSED and one log line with a fixed reason; the token is never logged or retur
 Generations are immutable: each mint writes a new ``g-<id>`` directory (``config.yml``, ``hosts.yml``) under
 the profile's lock, and no later call changes it while its token is valid, so a running child keeps what it
 was given. ``state.json`` beside them holds no secret: the current generation, each live generation's
-expiry, the next mint attempt and a revision of the settings and the broker's policy. A generation whose
-token expired RETIRE seconds ago gets the placeholder in place of its token; its directory stays, since a
-child whose GH_CONFIG_DIR no longer existed would fall back to the keyring.
+expiry, the next mint attempt and a revision of the settings and the broker's policy. A refresh first
+writes it without a current generation, so a refusal is durable before any mint. A generation whose token
+expired RETIRE seconds ago gets the placeholder in place of its token; its directory stays, since a child
+whose GH_CONFIG_DIR no longer existed would fall back to the keyring. On Windows a generation's ACL is
+checked when it is created and when this process first hands it out, not at every hand-out.
 """
 import contextlib
 import hashlib
@@ -62,8 +65,9 @@ ISO = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z')
 REVISION = re.compile(r'[0-9a-f]{64}')
 FIELDS = frozenset({'ok', 'operationId', 'operation', 'runtime', 'token', 'expiresAt', 'repositories',
                     'policyRevision'})
-# Every broker error but transport-failed is a refusal (provider-refused: GitHub refused the mint): it drops
-# the token at once. transport-failed and a broker that gives no answer keep a still valid token.
+# Only transport-failed (a failure that may pass) keeps a still valid token. Every other outcome drops it at
+# once: each other broker error (provider-refused: GitHub refused the mint), a malformed or missing answer,
+# settings that start no broker and any unexpected failure of the mint.
 ERRORS = runner.CODE_FIELDS['error']
 REFUSALS = ERRORS - {'transport-failed'}
 DENIED = (None, 0.0, None)
@@ -76,8 +80,10 @@ POWERSHELL = runner.SYSTEM_ROOT + '\\System32\\WindowsPowerShell\\v1.0\\powershe
 # The script's answer on failure: a fixed step name, or an exception's type and HRESULT, never a message.
 REASON = re.compile(r'refused:[A-Za-z0-9_.+:-]{1,200}')
 # Fixed script, the directory on stdin: a real directory (no reparse point) whose owner and only access
-# rule become this account, with inheritance cut, then read back; every file in it must hold that rule
-# alone, inherited (the files written into it). It names the failing step, never a path or message.
+# rule become this account, with inheritance cut, then read back; every file in it must be owned by this
+# account and hold that rule alone, inherited (the files written into it). It names the failing step, never
+# a path or message. It reads and writes only the owner and access sections (GetAccessControl and
+# SetAccessControl): Get-Acl and Set-Acl may touch the SACL, which needs SeSecurityPrivilege.
 RESTRICT_SCRIPT = r'''
 $ErrorActionPreference = 'Stop'
 try {
@@ -90,7 +96,7 @@ try {
   # Not Set-Acl: it rewrites the whole descriptor, SACL included, and needs SeSecurityPrivilege, which a
   # standard account lacks. SetAccessControl writes only the owner and access sections set above.
   $item.SetAccessControl($wanted)
-  $acl = Get-Acl -LiteralPath $path
+  $acl = (Get-Item -LiteralPath $path -Force).GetAccessControl('Owner, Access')
   $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
   if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $me) { throw 'owner' }
   if (!$acl.AreAccessRulesProtected) { throw 'inherited' }
@@ -98,7 +104,9 @@ try {
   foreach ($rule in $rules) { if ($rule.IdentityReference.Value -ne $me -or [int]$rule.AccessControlType -ne 0) { throw 'foreign-rule' } }
   foreach ($file in @(Get-ChildItem -LiteralPath $path -Force -File)) {
     if (([int]$file.Attributes -band 1024) -ne 0) { throw 'file-reparse' }
-    $fileRules = @((Get-Acl -LiteralPath $file.FullName).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    $fileAcl = $file.GetAccessControl('Owner, Access')
+    if ($fileAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $me) { throw 'file-owner' }
+    $fileRules = @($fileAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
     if ($fileRules.Count -lt 1) { throw 'file-no-rule' }
     foreach ($rule in $fileRules) { if (!$rule.IsInherited -or $rule.IdentityReference.Value -ne $me -or [int]$rule.AccessControlType -ne 0) { throw 'file-rule' } }
   }
@@ -106,7 +114,7 @@ try {
   exit 0
 } catch {
   $reason = $_.Exception.Message
-  if ($reason -cnotin @('not-directory', 'owner', 'inherited', 'no-rule', 'foreign-rule', 'file-reparse', 'file-no-rule', 'file-rule')) {
+  if ($reason -cnotin @('not-directory', 'owner', 'inherited', 'no-rule', 'foreign-rule', 'file-reparse', 'file-owner', 'file-no-rule', 'file-rule')) {
     $reason = $_.Exception.GetType().FullName + ':' + $_.Exception.HResult
   }
   [Console]::Out.Write("refused:$reason")
@@ -133,12 +141,13 @@ def enabled(get_config) -> bool:
 
 
 def profile_home() -> Path:
-    """The active Hermes profile's home (``HERMES_HOME``), as Hermes resolves it for this session."""
+    """The active Hermes profile's home (``HERMES_HOME``), as Hermes resolves it for this session; Hermes'
+    documented default only where Hermes cannot be imported. Any other failure reaches the resolver's refusal."""
     try:
         from hermes_constants import get_hermes_home
-        return Path(get_hermes_home())
-    except Exception:  # noqa: BLE001 - outside Hermes, fall back to its documented default
+    except ImportError:
         return Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes')
+    return Path(get_hermes_home())
 
 
 def account_home(windows: bool = runner.WINDOWS) -> Path:
@@ -159,7 +168,7 @@ def policy_revision(home=account_home):
 
 def parse(stdout: bytes, code: int, request: dict, identity: str, now: float):
     """(token, expiry in epoch seconds, policy revision) of a complete, unexpired token.read answer to
-    `request`, DENIED for the broker's refusal, or None for anything else."""
+    `request`, None for transport-failed (transient), DENIED for anything else."""
     try:
         answer = json.loads(stdout.decode('utf-8'))
     except ValueError:
@@ -175,27 +184,27 @@ def parse(stdout: bytes, code: int, request: dict, identity: str, now: float):
             and isinstance(answer['policyRevision'], str) and REVISION.fullmatch(answer['policyRevision'])
             and isinstance(answer['expiresAt'], str) and ISO.fullmatch(answer['expiresAt'])):
         note('token.read gave no valid answer')
-        return None
+        return DENIED
     try:
         expires = datetime.fromisoformat(answer['expiresAt'][:-1] + '+00:00').timestamp()
     except ValueError:
         expires = now  # ISO-shaped, yet no date (a 13th month).
     if expires <= now:
         note('token.read gave an expired token')
-        return None
+        return DENIED
     return answer['token'], expires, answer['policyRevision']
 
 
 def mint(configured: tuple, clock):
     """parse() of the broker's token.read under `configured` (runner.settings), judged at `clock()` after
-    the broker returned; None when no broker starts or none answers."""
+    the broker returned; DENIED when no broker starts or none answers."""
     identity, node_setting, broker_setting, timeout, roots = configured
     located = None
     if identity in runner.IDENTITIES and runner.valid_settings(node_setting, broker_setting, timeout, roots):
         located = runner.broker_argv(identity, node_setting, broker_setting)
     if located is None:
         note('no broker to start for these settings')
-        return None
+        return DENIED
     argv, broker_dir = located
     request = {'operationId': str(uuid.uuid4()), 'operation': 'token.read'}
     try:
@@ -203,7 +212,7 @@ def mint(configured: tuple, clock):
                                         min(timeout, MINT_TIMEOUT))
     except (runner.ChildFailed, OSError) as error:
         note(f'token.read gave no answer ({getattr(error, "error", type(error).__name__)})')
-        return None
+        return DENIED
     return parse(stdout, code, request, identity, clock())
 
 
@@ -228,20 +237,20 @@ def restrict(directory: Path) -> None:
         raise Refused(f'{directory.name}: ACL {reason} (exit {result.returncode})')
 
 
-def private(directory: Path, windows: bool = runner.WINDOWS, restricted=frozenset()):
+def private(directory: Path, windows: bool = runner.WINDOWS, known=None):
     """(device, inode) of `directory` once it is a real directory that only this account can use; else Refused.
 
     POSIX: owned by this account, then set to exactly 0700; another account's directory is refused. Windows:
-    owned by this account with its only access rule, every file in it inheriting that rule alone (restrict);
-    a directory checked earlier is known by its identity in `restricted`, so PowerShell runs once per
-    directory and process.
+    owned by this account with its only access rule, every file in it owned by this account and inheriting
+    that rule alone (restrict); a directory whose identity is still `known`, the one checked earlier at this
+    path, is not checked again, so PowerShell runs once per directory and process.
     """
     info = os.lstat(directory)
     key = (info.st_dev, info.st_ino)
     if not stat.S_ISDIR(info.st_mode) or reparse(info):
         raise Refused(f'{directory.name} is no real directory')
     if windows:
-        if key not in restricted:
+        if key != known:
             restrict(directory)
         return key
     if info.st_uid != os.geteuid():
@@ -310,13 +319,17 @@ def create(directory: Path, token: str, windows: bool = runner.WINDOWS) -> str:
     """The name of a new generation in `directory` that holds gh's configuration with `token`; nothing of it
     stays when it cannot be written whole.
 
-    On Windows the generation takes the default mode, so it and its files inherit the restricted directory's
-    single rule: Python 3.13 turns mode 0o700 into its own ACL, which also grants administrators and SYSTEM.
+    On Windows the generation takes the default mode (Python 3.13 turns mode 0o700 into its own ACL, which
+    also grants administrators and SYSTEM), and restrict() makes this account its owner and only grantee
+    before the token is written, so its files inherit that single rule; the files are checked before the
+    generation is first handed out (SessionEnv.current).
     """
     name = f'g-{uuid.uuid4().hex}'
     generation = directory / name
     generation.mkdir(mode=0o777 if windows else 0o700)
     try:
+        if windows:
+            restrict(generation)
         replace(generation / 'config.yml', CONFIG)
         replace(generation / 'hosts.yml', hosts(token))
     except Exception:
@@ -343,13 +356,30 @@ def load(path: Path, windows: bool = runner.WINDOWS):
     return state if valid else None
 
 
+def encode(state: dict) -> bytes:
+    return json.dumps(state, sort_keys=True).encode('utf-8')
+
+
+def placeholder(directory: Path, name: str) -> bool:
+    """Whether generation `name` holds no token any more: its hosts.yml now holds the placeholder, or the
+    generation is gone (nothing to replace). False after any other failure, so the next call tries again."""
+    try:
+        replace(directory / name / 'hosts.yml', hosts(PLACEHOLDER))
+    except FileNotFoundError:
+        note(f'{name} is gone; nothing to retire')
+    except OSError as error:
+        note(f'{name} keeps its expired token ({type(error).__name__})')
+        return False
+    return True
+
+
 class SessionEnv:
     """The ``ctx.register_session_env`` resolver of one profile; it never raises and never logs a secret."""
 
     def __init__(self, get_config, home=profile_home, clock=time.time, policy=policy_revision,
                  windows=runner.WINDOWS):
         self._get_config, self._home, self._clock, self._policy = get_config, home, clock, policy
-        self._windows, self._restricted = windows, set()
+        self._windows, self._checked = windows, {}
         self._lock = threading.Lock()
 
     def __call__(self, _session_id) -> dict:
@@ -368,69 +398,105 @@ class SessionEnv:
         return {'GH_CONFIG_DIR': str(generation or REFUSED), **dict.fromkeys(UNSET)}
 
     def private(self, directory: Path) -> None:
-        self._restricted.add(private(directory, self._windows, self._restricted))
+        """private() of `directory`, remembering its identity so this process checks it once (Windows)."""
+        self._checked[directory] = private(directory, self._windows, self._checked.get(directory))
 
     def publish(self, directory: Path):
-        """The generation gh may use now, or None: brought up to date under the profile's lock."""
+        """The generation gh may use now, or None: brought up to date under the profile's lock.
+
+        A refresh first writes state.json without a current generation, so a refusal stands even when the
+        final write fails; only that final write makes a generation current again. state.json is written
+        only when it changed.
+        """
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.private(directory)
         with exclusive(directory, self._windows):
             configured = runner.settings(self._get_config)
             policy = self._policy()
             revision = hashlib.sha256(repr((configured, policy)).encode('utf-8')).hexdigest()
-            state = load(directory / STATE, self._windows) or {'current': None, 'live': {}, 'retry': 0.0,
-                                                                 'revision': revision}
+            state = load(directory / STATE, self._windows)
+            written = state and encode(state)
+            state = state or {'current': None, 'live': {}, 'retry': 0.0, 'revision': revision}
             if state['revision'] != revision:  # Other settings or another policy: the generation is not theirs.
                 state.update(current=None, retry=0.0, revision=revision)
-            now = self._clock()
+            created = None
             try:
-                if now >= state['live'].get(state['current'], 0.0) - REFRESH and now >= state['retry']:
-                    self.renew(directory, state, configured, policy)
+                if self.due(state):
+                    previous, state['current'] = state['current'], None
+                    written = self.commit(directory, state, written)  # No mint unless the denial is durable.
+                    created = self.renew(directory, state, configured, policy, previous)
                 self.retire(directory, state)
-                return self.current(directory, state)
+                name = self.current(directory, state, policy)
             except Exception:
                 state['current'] = None  # A generation that failed is never handed out again.
                 raise
             finally:  # Also after a failure, so the next mint waits RETRY seconds.
-                replace(directory / STATE, json.dumps(state, sort_keys=True).encode('utf-8'))
+                self.commit(directory, state, written, created)
+            return self.valid(directory, state, name)
 
-    def renew(self, directory: Path, state: dict, configured: tuple, policy) -> None:
-        """Mint, at most once in RETRY seconds: a new generation for a token checked against `policy`, none
-        after a refusal or a policy that changed during the mint; no answer keeps the current one."""
+    def due(self, state: dict) -> bool:
+        """Whether to mint now: the current generation is within REFRESH of its expiry (or there is none),
+        and the last attempt is RETRY seconds past."""
+        now = self._clock()
+        return now >= state['live'].get(state['current'], 0.0) - REFRESH and now >= state['retry']
+
+    def commit(self, directory: Path, state: dict, written, created=None) -> bytes:
+        """Write `state` unless `written` already holds it; returns what state.json now holds. When it cannot
+        be written, the generation `created` in this call is removed: no state names it, no child has it."""
+        data = encode(state)
+        if data != written:
+            try:
+                replace(directory / STATE, data)
+            except Exception:
+                if created is not None:
+                    shutil.rmtree(directory / created, ignore_errors=True)
+                raise
+        return data
+
+    def renew(self, directory: Path, state: dict, configured: tuple, policy, previous):
+        """Mint, at most once in RETRY seconds; returns the name of the new generation, else None.
+
+        A token becomes a new current generation only when the broker checked it against `policy` and the
+        policy still hashes to it after the mint. transport-failed alone gives `previous` back, while it is
+        still valid and the policy unchanged; every other outcome leaves no current generation.
+        """
         try:
             minted = mint(configured, self._clock)
-        except Exception as error:  # noqa: BLE001 - an unexpected failure counts as no answer
+        except Exception as error:  # noqa: BLE001 - an unexpected failure drops the token like a refusal
             note(f'token.read failed ({type(error).__name__})')
-            minted = None
+            minted = DENIED
         state['retry'] = self._clock() + RETRY
+        unchanged = self._policy() == policy
         if minted is None:
-            return
+            if unchanged and self._clock() < state['live'].get(previous, 0.0):
+                state['current'] = previous
+            return None
         token, expires, used = minted
-        if token is not None and used != policy:
+        if token is None:
+            return None
+        if not unchanged or used != policy:
             note('the policy changed during token.read; its token is not used')
-            token = None
-        state['current'] = None
-        if token is not None:
-            state['current'] = create(directory, token, self._windows)
-            state['live'][state['current']] = expires
+            return None
+        state['current'] = create(directory, token, self._windows)
+        state['live'][state['current']] = expires
+        return state['current']
 
     def retire(self, directory: Path, state: dict) -> None:
-        """Replace the token of every generation RETIRE seconds past its expiry by the placeholder. The
-        directory stays: a child still pointed at it fails with HTTP 401 and never reaches the keyring."""
+        """Replace the token of every generation RETIRE seconds past its expiry by the placeholder; a
+        generation stays listed until that succeeded. The directory stays: a child still pointed at it
+        fails with HTTP 401 and never reaches the keyring. Forget the identity of unlisted generations."""
         now = self._clock()
         for name, expires in list(state['live'].items()):
-            if now >= expires + RETIRE:
+            if now >= expires + RETIRE and placeholder(directory, name):
                 del state['live'][name]
-                try:
-                    replace(directory / name / 'hosts.yml', hosts(PLACEHOLDER))
-                except OSError as error:
-                    note(f'{name} keeps its expired token ({type(error).__name__})')
         if state['current'] not in state['live']:
             state['current'] = None
+        self._checked = {path: key for path, key in self._checked.items()
+                         if path == directory or path.name in state['live']}
 
-    def current(self, directory: Path, state: dict):
-        """The current generation once it reads back as written and private and its token is still valid
-        after that check, else None."""
+    def current(self, directory: Path, state: dict, policy):
+        """The name of the current generation once it reads back as written and private and the policy
+        still hashes to `policy`, else None (Refused when it does not read back or the policy changed)."""
         name = state['current']
         if name is None:
             return None
@@ -439,4 +505,11 @@ class SessionEnv:
         if (verified(generation / 'config.yml', self._windows) != CONFIG
                 or not HOSTS.fullmatch(verified(generation / 'hosts.yml', self._windows) or b'')):
             raise Refused(f'{name} does not read back')
-        return generation if self._clock() < state['live'][name] else None
+        if self._policy() != policy:
+            raise Refused('the policy changed before the hand-out')
+        return name
+
+    def valid(self, directory: Path, state: dict, name):
+        """The generation `name` while its token is valid now, right before it is returned, else None. A
+        token valid here may still expire before gh first uses it."""
+        return directory / name if name is not None and self._clock() < state['live'][name] else None

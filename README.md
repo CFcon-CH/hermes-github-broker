@@ -13,7 +13,8 @@ There is no fallback to `gh`, personal access tokens, OAuth or `GH_TOKEN` /
 For reading GitHub (`gh pr view`, `gh api` GETs, `gh run view`, PR and CI status)
 the agent's own `gh` uses a short-lived, read-only installation token of the
 profile's App for the repositories of its policy, minted by the broker's opt-in
-`token.read`, never the operator's `gh` login (see [Read access for gh](#read-access-for-gh)).
+`token.read` instead of the operator's `gh` login, for `github.com` inside Hermes
+sessions started on the supported paths (see [Read access for gh](#read-access-for-gh)).
 
 - Public github.com repositories only, listed per identity in a local policy.
 - No repository creation, no force push, no tag push, no `workflows` permission,
@@ -202,7 +203,8 @@ placeholders:
 - `operations` lists what this identity may do; `identity` and `verify` need no listing.
 - Add `token.read` (version 2) to `operations` so the agent's `gh` can read the
   identity's repositories with the App's read-only token. Without it every `gh` call of
-  the agent fails with HTTP 401 while `read_token` is on (the default with an identity).
+  the agent gets the refused path and fails while `read_token` is on (the default with
+  an identity).
 - `allowedAuthorBotIds` (optional, version 2): bot IDs of configured identities
   whose commits this identity may push and whose closed PR branches it may
   delete; default its own bot.
@@ -266,6 +268,12 @@ returns the bot's name and email; then try a harmless write such as
 
 ## Read access for gh
 
+Deployment requirement: the Hermes profile home must be a local directory of your
+account whose ancestors no other account can replace or redirect (no network or
+redirected profile folder, no directory above it writable by another account). The
+plugin checks `github-broker-gh` and its generations, not the directories above
+them; "owner-only" below holds only on such a profile.
+
 The broker operation `token.read` (all three entrypoints) mints one installation
 token with exactly `contents`, `issues`, `pull_requests`, `actions`, `checks` and
 `statuses` read (plus GitHub's implicit `metadata: read`) for exactly the
@@ -274,8 +282,8 @@ token that names other permissions or other repositories. It needs `token.read` 
 the identity's `operations`, writes nothing (no receipt, no lock), and answers
 `{"ok":true,"operationId":…,"operation":"token.read","runtime":…,"token":…,"expiresAt":…,"repositories":[…],"policyRevision":…}`,
 where `policyRevision` is the SHA-256 of the `policy.json` bytes the mint was checked
-against. GitHub refusing the mint (HTTP 401, 403, 404 or any other unexpected answer)
-is `provider-refused`; only a failure that may pass (network, timeout, HTTP 429 or
+against. GitHub refusing the mint (HTTP 401, 403, 404, a redirect, which is never
+followed, or any other unexpected answer) is `provider-refused`; only a failure that may pass (network, timeout, HTTP 429 or
 5xx) is `transport-failed`.
 The token lives about an hour and is the broker's only output that contains a secret.
 
@@ -284,9 +292,11 @@ every subprocess a session starts (terminal foreground and background,
 `execute_code`'s `terminal()`) gets
 
 - `GH_CONFIG_DIR=<profile home>/github-broker-gh/g-<id>`, a generation directory
-  (owner-only: directories exactly `0700` and files exactly `0600` on POSIX; on
-  Windows owned by your account with your account as its only grantee, every file
-  holding only that rule, inherited), whose `hosts.yml` holds the token for
+  (owner-only on a profile that meets the deployment requirement above: directories
+  exactly `0700` and files exactly `0600` on POSIX; on Windows owned by your account
+  with your account as its only grantee, every file owned by your account and
+  holding only that rule, inherited, as checked when the generation was created),
+  whose `hosts.yml` holds the token for
   `github.com` and whose `config.yml` pins gh's config version, so gh runs no
   migration;
 - `GH_HOST`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` unset, which Hermes
@@ -329,9 +339,12 @@ to the operator's login in the OS keyring (where `gh auth login` stores it; cli/
 resolver always sets `GH_CONFIG_DIR`, and to one of two places only:
 
 - a generation `github-broker-gh/g-<id>` that, in this very call, read back as a
-  private real directory (no link, junction or other reparse point; POSIX: owned
-  by your account) holding exactly `config.yml` and a `hosts.yml` with a token,
-  and whose token was still valid after that check;
+  real directory (no link, junction or other reparse point; POSIX: owned by your
+  account and set to `0700`; Windows: its ACL as checked when it was created and
+  when this process first handed it out) holding exactly `config.yml` and a
+  `hosts.yml` with a token, while `policy.json` still hashed to the revision it was
+  minted for and its token was still valid right before the resolver returned
+  (a token can still expire before `gh` first uses it);
 - otherwise a path that gh cannot load: `/dev/null/github-broker-gh` (`/dev/null` is
   no directory), on Windows `C:\Windows\github-broker-gh|refused` (`|` is in no
   Windows name). gh then stops with "failed to read configuration" before any
@@ -339,7 +352,8 @@ resolver always sets `GH_CONFIG_DIR`, and to one of two places only:
   the settings, finding the profile home, the lock, the mint, a write, the ACL
   script, the read-back), and every state without a valid token: no `token.read`
   in the policy, a refused or failed mint, an expired token, identity `none` with
-  `read_token: true`. Only `read_token: false` makes the resolver set nothing.
+  `read_token: true`. The resolver sets nothing only while `read_token` is off:
+  `false`, or unset (the default) with identity `none`.
 
 Generations are immutable. Each mint writes a new `g-<id>` under the profile's lock
 (`github-broker-gh/.lock`, across threads and processes) and no later call changes
@@ -356,11 +370,18 @@ A new generation is minted only when the current one is within five minutes of i
 expiry, or when the settings or `policy.json` changed. Any change of `policy.json`
 (a repository or `token.read` removed) makes the next call mint again. The plugin
 publishes a token only when the `policyRevision` the broker returns equals the hash
-it measured before the mint, so a policy changed during the mint publishes nothing.
-A refusal of the broker (every error but `transport-failed`, `provider-refused`
-included) hands out the refused path at once instead of a still valid generation;
-only `transport-failed` or a broker that gives no answer keeps handing out a still
-valid generation until it expires.
+it measured before the mint and the hash it measures again after it, so a policy
+changed during the mint publishes nothing; before handing out a cached generation it
+hashes `policy.json` again and refuses on a change. Before each mint the plugin writes
+`state.json` without a current generation, and mints only once that write succeeded;
+only the final write of a successful refresh makes a generation current again. So a
+refusal stands for every process even when the final write fails, and a generation
+whose state cannot be written is removed before anyone gets it. Only
+`transport-failed` (a failure that may pass) gives the previous generation back, and
+only while it is still valid and `policy.json` unchanged. Every other outcome hands
+out the refused path at once instead of a still valid generation: every other
+broker error (`provider-refused` included), a malformed or missing answer (a broker
+timeout included), settings that start no broker, and any unexpected failure.
 
 None of this revokes anything. A child already started keeps its `GH_CONFIG_DIR`,
 and its generation keeps its token until the token expires (about an hour); a
@@ -368,18 +389,26 @@ token issued, or copied out of `hosts.yml`, stays valid at GitHub until then unl
 you revoke it there (`DELETE /installation/token` with that token, or suspend or
 uninstall the App). Five minutes after a generation's token expired, the plugin
 replaces that token with the fixed placeholder `hermes-github-broker-no-token` (gh
-then fails with HTTP 401). It keeps the two small files and the directory: a child
+then fails with HTTP 401); a generation stays listed in `state.json`, and is tried
+again at the next call, until that write succeeded. It keeps the two small files and the directory: a child
 whose `GH_CONFIG_DIR` vanished would fall back to the keyring, so the plugin never
 removes a generation. Remove old `g-<id>` directories yourself only when no
 process started from a session can still use them.
 
 On Windows the plugin runs a fixed PowerShell script (by absolute path under
-`C:\Windows`, with a constructed environment) once per directory and process, for
-`github-broker-gh` and for each generation: it refuses a reparse point, makes your
-account the owner and the only grantee of the directory, inheritance cut, and checks
-that every file in it holds only that rule, inherited. A directory that cannot be set
-so, or holds a file with another rule, is refused (refused path); the log names the
-failing step (or the exception type and HRESULT) the script reports.
+`C:\Windows`, with a constructed environment) for `github-broker-gh` once per
+process, and for each new generation twice: before its token is written and again,
+files included, before it is first handed out. The script refuses a reparse point,
+makes your account the owner and the only grantee of the directory, inheritance cut,
+and checks that every file in it is owned by your account and holds only that rule,
+inherited. It reads and writes only the owner and access sections
+(`GetAccessControl`, `SetAccessControl`), so a standard account without
+`SeSecurityPrivilege` can run it. A directory that cannot be set so, or holds a file
+with another owner or rule, is refused (refused path); the log names the failing step
+(or the exception type and HRESULT) the script reports. PowerShell takes seconds, so
+a generation already checked is not checked again at every hand-out: changing its
+ACL later needs write access to your own profile, which is trusted operator space
+like its ancestors (deployment requirement above).
 
 Known limit: the plugin checks `github-broker-gh` and its generations, not the
 directories above them. The profile home is trusted operator space: a process
@@ -420,8 +449,10 @@ credential you choose for it, or not at all.
   token of about an hour for the identity's policy repositories. It cannot write, but
   treat it and every authenticated read as sensitive even for public repositories:
   it reads what anonymous access cannot, such as Actions logs and artifacts, under
-  the App's higher rate limit and in its name. The file is owner-only, so another OS
-  account cannot read it; any process of the same account can, like the App key, and
+  the App's higher rate limit and in its name. On a profile that meets the deployment
+  requirement of [Read access for gh](#read-access-for-gh) the file is owner-only
+  (POSIX: `0600` in a `0700` directory; Windows: the single rule of your account,
+  checked when its generation was created), so another OS account cannot read it; any process of the same account can, like the App key, and
   so can the agent: nothing stops a readable file from reaching the model (`cat`
   in a terminal is enough). Keep secrets out of logs and artifacts of the policy
   repositories, and revoke a token you believe was copied (see
