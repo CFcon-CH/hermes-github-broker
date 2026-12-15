@@ -65,15 +65,28 @@ export async function authenticateRepository(http:Http, key:Buffer, identity:Ide
   return {token:secret, target};
 }
 /**
+ * The policy repositories of `identity` as ID to slug. A repeated identical pair counts once;
+ * one ID under two slugs, or one slug under two IDs, is a contradictory policy (policy-invalid).
+ */
+function repositoryPairs(identity:Identity):Map<number,string> {
+  const slugs = new Map<number,string>();
+  for (const r of identity.repositories) {
+    if ((slugs.get(r.id) ?? r.slug) !== r.slug) fail('policy-invalid');
+    slugs.set(r.id, r.slug);
+  }
+  if (new Set(slugs.values()).size !== slugs.size) fail('policy-invalid');
+  return slugs;
+}
+/**
  * One installation token with exactly `permissions` for every policy repository of the
  * identity, never the whole installation. The token must name its permissions and list
  * exactly those repositories, each public under its policy slug. Three requests: the
- * App, the installation, the token. Returns the token, its expiry (ISO 8601) and the slugs.
+ * App, the installation, the token, none for a contradictory policy. Returns the token, its expiry (ISO 8601) and the slugs.
  */
 export async function authenticateRead(http:Http, key:Buffer, identity:Identity, now:number, permissions:Permissions): Promise<{token:string; expiresAt:string; repositories:string[]}> {
+  const slugs = repositoryPairs(identity);
   const signed = await checkApp(http, key, identity, now, permissions);
   checkInstallation(await http('GET',`/app/installations/${identity.installationId}`,signed), identity, permissions);
-  const slugs = new Map(identity.repositories.map(r => [r.id, r.slug]));
   const token = await http('POST',`/app/installations/${identity.installationId}/access_tokens`,signed,{repository_ids:[...slugs.keys()],permissions});
   const secret = checkToken(token, permissions, now, true);
   const listed = token.repositories as Answer[] | undefined;

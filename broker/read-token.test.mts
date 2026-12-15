@@ -86,6 +86,14 @@ test('token.read is an opt-in: a runtime without it, or a version 1 policy, is r
   }
 });
 
+test('a policy that names one repository under two slugs, or two repositories under one slug, is refused before any request',async(t)=>{
+  for (const extra of [{slug:'example/renamed',id:55},{slug:'example/project',id:57}]) {
+    const dir=root(t,'claude',r=>{r.claude.repositories.push(extra);}), gh=github('claude');
+    assert.deepEqual(await claude(request(),{root:dir,fetch:gh.fetch}),{ok:false,error:'policy-invalid'},JSON.stringify(extra));
+    assert.equal(gh.calls.length,0);
+  }
+});
+
 test('a policy that repeats a repository mints for it once',async(t)=>{
   const dir=root(t,'claude',r=>{r.claude.repositories.push({slug:'example/project',id:55});}), gh=github('claude');
   const result=await claude(request(),{root:dir,fetch:gh.fetch});
