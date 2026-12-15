@@ -692,11 +692,19 @@ def windows_resolver(env, monkeypatch, restrict):
 
 
 def test_windows_checks_every_directory_once_and_hands_out_its_generation(env, monkeypatch):
-    checked = []
+    checked, made = [], []
+    original = Path.mkdir
+
+    def mkdir(path, mode=0o777, **kwargs):
+        made.append((path.name, mode))
+        return original(path, mode, **kwargs)
+    monkeypatch.setattr(Path, 'mkdir', mkdir)
     resolver = windows_resolver(env, monkeypatch, checked.append)
     generation = resolver('s')['GH_CONFIG_DIR']
     assert hosts_token(generation) == TOKEN and resolver('s')['GH_CONFIG_DIR'] == generation
     assert checked == [env.directory, Path(generation)]
+    # The generation inherits the directory's single rule: no mode that Python turns into an ACL of its own.
+    assert (Path(generation).name, 0o777) in made
 
 
 def test_a_generation_refused_by_its_acl_check_is_not_handed_out(env, monkeypatch, caplog):

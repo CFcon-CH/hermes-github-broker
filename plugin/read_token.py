@@ -304,12 +304,16 @@ def hosts(token: str) -> bytes:
     return f'github.com:\n    oauth_token: {json.dumps(token)}\n    git_protocol: https\n'.encode('utf-8')
 
 
-def create(directory: Path, token: str) -> str:
+def create(directory: Path, token: str, windows: bool = runner.WINDOWS) -> str:
     """The name of a new generation in `directory` that holds gh's configuration with `token`; nothing of it
-    stays when it cannot be written whole."""
+    stays when it cannot be written whole.
+
+    On Windows the generation takes the default mode, so it and its files inherit the restricted directory's
+    single rule: Python 3.13 turns mode 0o700 into its own ACL, which also grants administrators and SYSTEM.
+    """
     name = f'g-{uuid.uuid4().hex}'
     generation = directory / name
-    generation.mkdir(mode=0o700)
+    generation.mkdir(mode=0o777 if windows else 0o700)
     try:
         replace(generation / 'config.yml', CONFIG)
         replace(generation / 'hosts.yml', hosts(token))
@@ -405,7 +409,7 @@ class SessionEnv:
             token = None
         state['current'] = None
         if token is not None:
-            state['current'] = create(directory, token)
+            state['current'] = create(directory, token, self._windows)
             state['live'][state['current']] = expires
 
     def retire(self, directory: Path, state: dict) -> None:
