@@ -362,7 +362,11 @@ every later subprocess gets the newest generation without any write.
 `github-broker-gh/state.json` holds no secret: the current generation, each
 generation's expiry, the next mint attempt and a revision of the plugin settings and
 the broker's `policy.json` (`~/.hermes/github-broker/policy.json` of the OS
-account). The token is stored once, in its generation's `hosts.yml`. Two processes
+account, the home as the broker resolves it: the password entry of the effective
+user, on Windows the profile directory of the process token). The plugin hashes
+`policy.json` only as a regular, unlinked file (no reparse point) that on POSIX is
+owned by this account without group or other permissions, as the broker reads it;
+otherwise it has no revision. The token is stored once, in its generation's `hosts.yml`. Two processes
 never mint at once; on Windows a call waits about ten seconds for the lock and then
 gets the refused path.
 
@@ -375,10 +379,14 @@ changed during the mint publishes nothing; before handing out a cached generatio
 hashes `policy.json` again and refuses on a change. Before each mint the plugin writes
 `state.json` without a current generation, and mints only once that write succeeded;
 only the final write of a successful refresh makes a generation current again. So a
-refusal stands for every process even when the final write fails, and a generation
-whose state cannot be written is removed before anyone gets it. Only
-`transport-failed` (a failure that may pass) gives the previous generation back, and
-only while it is still valid and `policy.json` unchanged. Every other outcome hands
+refusal stands for every process even when the final write fails. A generation that
+was never published is removed, where possible, when that final write fails; a crash
+between its creation and that write can leave an untracked generation, which is never
+handed out. After the final write the plugin hashes `policy.json` once more, with the
+expiry check, right before it returns the generation, and refuses on a change. Only
+`transport-failed` (a failure that may pass, with a non-zero exit and a complete
+broker error receipt for this request and identity) gives the previous generation
+back, and only while it is still valid and `policy.json` unchanged. Every other outcome hands
 out the refused path at once instead of a still valid generation: every other
 broker error (`provider-refused` included), a malformed or missing answer (a broker
 timeout included), settings that start no broker, and any unexpected failure.
@@ -389,16 +397,18 @@ token issued, or copied out of `hosts.yml`, stays valid at GitHub until then unl
 you revoke it there (`DELETE /installation/token` with that token, or suspend or
 uninstall the App). Five minutes after a generation's token expired, the plugin
 replaces that token with the fixed placeholder `hermes-github-broker-no-token` (gh
-then fails with HTTP 401); a generation stays listed in `state.json`, and is tried
-again at the next call, until that write succeeded. It keeps the two small files and the directory: a child
+then fails with HTTP 401), never through a generation or `hosts.yml` that is a link or
+reparse point; a generation stays listed in `state.json`, and is tried again at the
+next call, until that write succeeded. It keeps the two small files and the directory: a child
 whose `GH_CONFIG_DIR` vanished would fall back to the keyring, so the plugin never
 removes a generation. Remove old `g-<id>` directories yourself only when no
 process started from a session can still use them.
 
 On Windows the plugin runs a fixed PowerShell script (by absolute path under
 `C:\Windows`, with a constructed environment) for `github-broker-gh` once per
-process, and for each new generation twice: before its token is written and again,
-files included, before it is first handed out. The script refuses a reparse point,
+process, and for each new generation three times: before any file is written, once
+the empty temporary file of `hosts.yml` exists and before the token is written into
+it, and again, files included, before it is first handed out. The script refuses a reparse point,
 makes your account the owner and the only grantee of the directory, inheritance cut,
 makes your account the owner of every file in it (an elevated account creates files
 owned by Administrators), and checks that every file reads back owned by your account
@@ -484,7 +494,7 @@ python -m pytest    # 100 % line and branch coverage of __init__.py and plugin/
 
 The plugin tests also run the real GitHub CLI (`gh` on `PATH`, as on GitHub's runners)
 to show that it reads the published token and that the refused path stops it, also
-after an injected publication failure with an account home that holds no login. Two
+run as the same OS account with its home variables on an empty directory. Two
 real OS processes show that one profile mints once under the lock.
 
 The Python end-to-end tests run the real broker with a synthetic OS account home.

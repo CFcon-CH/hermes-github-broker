@@ -1,4 +1,5 @@
 """The session environment that gives the agent's gh the App's read-only token and never the operator's login."""
+import ctypes
 import hashlib
 import json
 import logging
@@ -152,25 +153,95 @@ def test_a_failing_hermes_home_is_refused_not_replaced_by_the_default(monkeypatc
     assert messages(caplog) == ['github-broker: read_token: finding the profile home failed (PermissionError)']
 
 
+def test_only_a_missing_hermes_module_falls_back_to_the_default(monkeypatch, tmp_path, caplog, child):
+    monkeypatch.setitem(sys.modules, 'hermes_constants', types.ModuleType('hermes_constants'))
+    with pytest.raises(ImportError) as missing_name:
+        read_token.profile_home()
+    assert type(missing_name.value) is ImportError  # A missing name is no missing module.
+    assert SessionEnv(claude_settings)('s')['GH_CONFIG_DIR'] == REFUSED
+    monkeypatch.delitem(sys.modules, 'hermes_constants')
+    (tmp_path / 'hermes_constants.py').write_text('import hermes_github_broker_missing_dependency\n', encoding='utf-8')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with pytest.raises(ModuleNotFoundError, match='hermes_github_broker_missing_dependency'):
+        read_token.profile_home()
+    assert SessionEnv(claude_settings)('s')['GH_CONFIG_DIR'] == REFUSED
+    assert messages(caplog) == [
+        'github-broker: read_token: finding the profile home failed (ImportError)',
+        'github-broker: read_token: finding the profile home failed (ModuleNotFoundError)']
+
+
 def test_the_account_home_is_the_password_entry_on_posix_and_the_profile_on_windows(monkeypatch, tmp_path):
     pwd = types.ModuleType('pwd')
     pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir=str(tmp_path / f'account-{uid}'))
     monkeypatch.setitem(sys.modules, 'pwd', pwd)
     monkeypatch.setattr(os, 'geteuid', lambda: 7, raising=False)
     assert read_token.account_home(windows=False) == tmp_path / 'account-7'
-    assert read_token.account_home(windows=True) == Path.home()
+    monkeypatch.setattr(read_token, 'profile_directory', lambda: str(tmp_path / 'profile'))
+    assert read_token.account_home(windows=True) == tmp_path / 'profile'
+
+
+def windows_dlls(calls: list, opened=True, found=True):
+    """A ctypes.WinDLL stand-in: OpenProcessToken, GetUserProfileDirectoryW and CloseHandle record their calls."""
+    def load(name, use_last_error):
+        assert use_last_error
+
+        def open_token(handle, access, _token):
+            calls.append(('open', handle.value, access))
+            return opened
+
+        def profile(_token, buffer, _size):
+            calls.append(('profile',))
+            buffer.value = 'C:\\Users\\agent'
+            return found
+        return SimpleNamespace(OpenProcessToken=open_token, GetUserProfileDirectoryW=profile,
+                               CloseHandle=lambda _token: calls.append(('close',)))
+    return load
+
+
+def test_the_windows_profile_is_the_token_profile_directory():
+    calls = []
+    assert read_token.profile_directory(windows_dlls(calls)) == 'C:\\Users\\agent'
+    assert calls == [('open', ctypes.c_void_p(-1).value, 8), ('profile',), ('close',)]  # GetCurrentProcess()
+    calls.clear()
+    with pytest.raises(OSError, match='^OpenProcessToken failed$'):
+        read_token.profile_directory(windows_dlls(calls, opened=False))
+    assert [call[0] for call in calls] == ['open']
+    calls.clear()
+    with pytest.raises(OSError, match='^GetUserProfileDirectoryW failed$'):
+        read_token.profile_directory(windows_dlls(calls, found=False))
+    assert calls[1:] == [('profile',), ('close',)]
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='the Windows API exists only on Windows')
+def test_the_real_windows_profile_directory_exists():
+    assert Path(read_token.profile_directory()).is_dir()
 
 
 def test_the_policy_revision_is_the_hash_of_the_broker_policy(tmp_path):
     root = tmp_path / '.hermes' / 'github-broker'
     root.mkdir(parents=True)
-    assert read_token.policy_revision(lambda: tmp_path) is None
+    assert read_token.policy_revision(lambda: tmp_path, windows=True) is None
+    (root / 'policy.json').mkdir()
+    assert read_token.policy_revision(lambda: tmp_path, windows=True) is None  # No regular file.
+    (root / 'policy.json').rmdir()
     (root / 'policy.json').write_bytes(b'{"version":2}')
-    assert read_token.policy_revision(lambda: tmp_path) == hashlib.sha256(b'{"version":2}').hexdigest()
+    assert read_token.policy_revision(lambda: tmp_path, windows=True) == hashlib.sha256(b'{"version":2}').hexdigest()
 
     def unknown():
         raise KeyError('no password entry')
     assert read_token.policy_revision(unknown) is None
+
+
+@pytest.mark.parametrize('mode, readable', [(0o600, True), (0o400, True), (0o700, True), (0o640, False),
+                                            (0o602, False), (0o620, False)])
+def test_the_policy_is_read_with_the_broker_mode_check(tmp_path, monkeypatch, mode, readable):
+    path = tmp_path / 'policy.json'
+    path.write_bytes(b'content')
+    fake, owner = stat_of(path, st_mode=stat.S_IFREG | mode), os.lstat(path).st_uid
+    monkeypatch.setattr(os, 'geteuid', lambda: owner, raising=False)
+    monkeypatch.setattr(os, 'lstat', lambda _path: fake)
+    assert read_token.verified(path, False, read_token.OWNER_ONLY) == (b'content' if readable else None)
+    assert read_token.verified(path, False) == (b'content' if mode == 0o600 else None)
 
 
 @pytest.mark.real_acl
@@ -400,6 +471,51 @@ def test_a_policy_changed_before_a_cached_hand_out_is_refused_and_minted_again(e
     assert second != first and hosts_token(second) == 'ghs_next' and len(env.child.calls) == 2
 
 
+def test_a_policy_changed_after_the_final_state_write_is_refused_and_minted_again(env, monkeypatch, caplog):
+    original = SessionEnv.commit
+
+    def commit(self, directory, state, written, created=None):
+        data = original(self, directory, state, written, created)
+        if state['current'] is not None:  # The final write named the new generation; now the policy changes.
+            env.child.policy = CHANGED
+        return data
+    monkeypatch.setattr(SessionEnv, 'commit', commit)
+    assert env.resolve() == REFUSED and len(env.child.calls) == 1
+    assert messages(caplog) == ['github-broker: read_token: the policy changed before the hand-out']
+    second = env.resolve()  # The stored revision is the old policy's: the next call mints again.
+    assert second != REFUSED and len(env.child.calls) == 2 and stored(env)['current'] == Path(second).name
+
+
+def test_retirement_writes_nothing_through_a_generation_that_is_no_real_one(env, tmp_path, caplog):
+    first = Path(env.resolve())
+    env.child.reply = lambda request: TRANSPORT
+    env.clock.now = NOW + 3600 + RETIRE
+    shutil.rmtree(first)
+    first.mkdir()
+    (first / 'hosts.yml').mkdir()  # No regular file.
+    assert env.resolve() == REFUSED and stored(env)['live'] == {first.name: NOW + 3600}
+    assert f'github-broker: read_token: {first.name} is no real generation; nothing is written through it' in \
+        messages(caplog)
+    shutil.rmtree(first)
+    first.write_bytes(b'')  # No directory.
+    assert env.resolve() == REFUSED and stored(env)['live'] == {first.name: NOW + 3600}
+    if os.name != 'nt':  # A link to a generation elsewhere is not followed.
+        elsewhere = tmp_path / 'elsewhere'
+        elsewhere.mkdir()
+        (elsewhere / 'hosts.yml').write_bytes(b'outside')
+        first.unlink()
+        first.symlink_to(elsewhere, target_is_directory=True)
+        assert env.resolve() == REFUSED and stored(env)['live'] == {first.name: NOW + 3600}
+        assert os.listdir(elsewhere) == ['hosts.yml'] and (elsewhere / 'hosts.yml').read_bytes() == b'outside'
+
+
+def test_real_takes_neither_a_link_nor_a_reparse_point(tmp_path, monkeypatch):
+    assert read_token.real(tmp_path, stat.S_ISDIR) and not read_token.real(tmp_path, stat.S_ISREG)
+    fake = stat_of(tmp_path, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    monkeypatch.setattr(os, 'lstat', lambda _path: fake)
+    assert not read_token.real(tmp_path, stat.S_ISDIR)
+
+
 @pytest.mark.parametrize('reply', [
     lambda request: (0, b'{"ok":true}'), lambda request: (0, b'not json'),
     lambda request: (1, b'{"ok":false,"error":"broker-timeout"}'),
@@ -438,12 +554,12 @@ def state_writes(monkeypatch, fail):
     """Make the state writes numbered in `fail` (from 1) raise; the others and every other file pass."""
     original, count = read_token.replace, [0]
 
-    def replace(target, data):
+    def replace(target, data, check=None):
         if target.name == read_token.STATE:
             count[0] += 1
             if count[0] in fail:
                 raise PermissionError('refused')
-        return original(target, data)
+        return original(target, data, check)
     monkeypatch.setattr(read_token, 'replace', replace)
     return count
 
@@ -564,6 +680,23 @@ def test_only_transport_failed_is_transient(error, expected):
     request = {'operationId': str(uuid.uuid4()), 'operation': 'token.read'}
     stdout = json.dumps({'ok': False, 'error': error}).encode()
     assert read_token.parse(stdout, 1, request, 'claude', NOW) == expected
+
+
+@pytest.mark.parametrize('code, edit, expected', [
+    (1, {}, None),
+    (1, {'operationId': 'ID', 'runtime': 'claude', 'operation': 'token.read', 'cause': 'http-5xx'}, None),
+    (0, {}, DENIED), (2, {'ok': True}, DENIED), (1, {'ok': None}, DENIED), (1, {'ok': 'false'}, DENIED),
+    (1, {'operationId': str(uuid.uuid4())}, DENIED), (1, {'runtime': 'codex'}, DENIED),
+    (1, {'operation': 'identity'}, DENIED), (1, {'reason': 'no-such-reason'}, DENIED), (1, {'runtime': 7.5}, DENIED),
+])
+def test_a_transient_failure_needs_a_failing_exit_and_a_whole_error_receipt(caplog, code, edit, expected):
+    request = {'operationId': str(uuid.uuid4()), 'operation': 'token.read'}
+    edit = {key: request['operationId'] if value == 'ID' else value for key, value in edit.items()}
+    stdout = json.dumps({'ok': False, 'error': 'transport-failed', **edit}).encode()
+    assert read_token.parse(stdout, code, request, 'claude', NOW) == expected
+    logged = 'token.read failed: transport-failed' if expected is None else 'token.read gave no valid answer'
+    assert messages(caplog) == [f'github-broker: read_token: {logged}']
+    assert read_token.parse(b'transport-failed', 1, request, 'claude', NOW) == DENIED
 
 
 def test_a_token_answer_needs_exit_zero_and_one_json_object():
@@ -861,8 +994,10 @@ def test_windows_checks_every_directory_once_and_hands_out_its_generation(env, m
     # The generation is restricted before its token is written and checked again, files included, before
     # its first hand-out; later calls of this process take it as checked.
     files = ['config.yml', 'hosts.yml']
+    [temp] = [name for path, names in checked for name in names if name.endswith('.tmp')]
+    assert re.fullmatch(r'\.hosts\.yml\.[0-9a-f]{32}\.tmp', temp)
     assert [(path, names) for path, names in checked if path != env.directory] == [
-        (Path(generation), []), (Path(generation), files)]
+        (Path(generation), []), (Path(generation), sorted(['config.yml', temp])), (Path(generation), files)]
     assert checked[0][0] == env.directory
     # The generation inherits the directory's single rule: no mode that Python turns into an ACL of its own.
     assert (Path(generation).name, 0o777) in made
@@ -872,9 +1007,31 @@ def test_windows_checks_every_directory_once_and_hands_out_its_generation(env, m
 @pytest.mark.parametrize('windows', [False, True])
 def test_create_restricts_a_windows_generation_before_its_token_is_written(tmp_path, monkeypatch, windows):
     seen = []
-    monkeypatch.setattr(read_token, 'restrict', lambda path: seen.append(sorted(os.listdir(path))))
+
+    def restrict(path):  # Every file it sees is still empty or holds no token.
+        seen.append({name: (path / name).read_bytes() for name in sorted(os.listdir(path))})
+    monkeypatch.setattr(read_token, 'restrict', restrict)
     name = read_token.create(tmp_path, TOKEN, windows)
-    assert hosts_token(tmp_path / name) == TOKEN and seen == ([[]] if windows else [])
+    assert hosts_token(tmp_path / name) == TOKEN
+    if windows:
+        [empty, with_temp] = seen
+        temp = (set(with_temp) - {'config.yml'}).pop()
+        assert empty == {} and with_temp == {'config.yml': read_token.CONFIG, temp: b''}
+    else:
+        assert seen == []
+
+
+def test_a_temporary_file_refused_by_its_acl_check_never_holds_the_token(tmp_path, monkeypatch):
+    seen = []
+
+    def refused(path):
+        seen.append(sorted(os.listdir(path)))
+        if len(seen) == 2:
+            raise Refused(f'{path.name}: ACL refused:file-owner (exit 1)')
+    monkeypatch.setattr(read_token, 'restrict', refused)
+    with pytest.raises(Refused):
+        read_token.create(tmp_path, TOKEN, windows=True)
+    assert list(tmp_path.iterdir()) == [] and len(seen) == 2
 
 
 def test_a_generation_whose_restriction_fails_is_removed_before_any_token_is_written(tmp_path, monkeypatch):
@@ -916,7 +1073,7 @@ def test_a_failure_before_the_publication_still_fails_closed(caplog, child, get_
 def gh(config_dir: str, *args: str, home=None) -> subprocess.CompletedProcess:
     process_env = {key: value for key, value in os.environ.items()
                    if key not in ('GH_TOKEN', 'GITHUB_TOKEN', *read_token.UNSET)}
-    if home is not None:  # An account with no gh login and no keyring service of its own.
+    if home is not None:  # The same account, its home variables on an empty directory, no session bus.
         process_env.update({name: str(home) for name in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA',
                                                          'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME')})
         process_env.pop('DBUS_SESSION_BUS_ADDRESS', None)
@@ -1007,8 +1164,9 @@ def test_a_failed_publication_reaches_no_credential_end_to_end(env, monkeypatch,
     assert any(re.fullmatch(f'github-broker: read_token: {logged}', message) for message in messages(caplog))
 
 
-def test_the_real_gh_finds_no_credential_on_the_refused_path_of_an_account_without_a_login(tmp_path):
-    """The real gh (on PATH; GitHub runners have it) with the refused path and an account of its own."""
+def test_the_real_gh_finds_no_credential_on_the_refused_path_with_empty_home_variables(tmp_path):
+    """The real gh (on PATH; GitHub runners have it) with the refused path, run as the same OS account with
+    only its home variables (HOME, USERPROFILE, APPDATA, XDG_*) pointed at an empty directory."""
     account = tmp_path / 'account'
     account.mkdir()
     result = gh(REFUSED, 'auth', 'token', '--hostname', 'github.com', home=account)

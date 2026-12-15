@@ -68,12 +68,14 @@ FIELDS = frozenset({'ok', 'operationId', 'operation', 'runtime', 'token', 'expir
 # Only transport-failed (a failure that may pass) keeps a still valid token. Every other outcome drops it at
 # once: each other broker error (provider-refused: GitHub refused the mint), a malformed or missing answer,
 # settings that start no broker and any unexpected failure of the mint.
-ERRORS = runner.CODE_FIELDS['error']
-REFUSALS = ERRORS - {'transport-failed'}
 DENIED = (None, 0.0, None)
 # Version 1 of gh's config: gh runs no multi-account migration, which would move the token to the keyring.
 CONFIG = b'version: "1"\n'
 MAX_FILE = 65536
+# The modes verified() takes: exactly 0600 for the resolver's own files; for the broker's policy.json any mode
+# without group or other bits, as the broker reads it (key-access.mts).
+PRIVATE = frozenset({0o600})
+OWNER_ONLY = frozenset(range(0, 0o1000, 0o100))
 NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 BINARY = getattr(os, 'O_BINARY', 0)
 POWERSHELL = runner.SYSTEM_ROOT + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
@@ -147,42 +149,73 @@ def enabled(get_config) -> bool:
 
 def profile_home() -> Path:
     """The active Hermes profile's home (``HERMES_HOME``), as Hermes resolves it for this session; Hermes'
-    documented default only where Hermes cannot be imported. Any other failure reaches the resolver's refusal."""
+    documented default only where its module does not exist. Any other failure (a missing name, a failing
+    dependency) reaches the resolver's refusal."""
     try:
         from hermes_constants import get_hermes_home
-    except ImportError:
+    except ModuleNotFoundError as error:
+        if error.name != 'hermes_constants':  # A dependency of Hermes, not Hermes, is missing.
+            raise
         return Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes')
     return Path(get_hermes_home())
 
 
+def profile_directory(load=None) -> str:
+    """Windows: the profile directory of this process's account, GetUserProfileDirectoryW of its token, which
+    is what Node's os.userInfo().homedir reads (libuv uv_os_get_passwd), whatever USERPROFILE says."""
+    import ctypes
+    from ctypes import wintypes
+    load = load or ctypes.WinDLL
+    advapi32, userenv, kernel32 = (load(name, use_last_error=True)
+                                   for name in ('advapi32', 'userenv', 'kernel32'))
+    advapi32.OpenProcessToken.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
+    userenv.GetUserProfileDirectoryW.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    token, size = wintypes.HANDLE(), wintypes.DWORD(32768)
+    buffer = ctypes.create_unicode_buffer(size.value)
+    # -1 is GetCurrentProcess()'s pseudo handle; 8 is TOKEN_QUERY.
+    if not advapi32.OpenProcessToken(wintypes.HANDLE(-1), 8, ctypes.byref(token)):
+        raise OSError('OpenProcessToken failed')
+    try:
+        if not userenv.GetUserProfileDirectoryW(token, buffer, ctypes.byref(size)):
+            raise OSError('GetUserProfileDirectoryW failed')
+    finally:
+        kernel32.CloseHandle(token)
+    return buffer.value
+
+
 def account_home(windows: bool = runner.WINDOWS) -> Path:
-    """The OS account's home, where the broker keeps its root (Node's os.userInfo().homedir)."""
+    """The OS account's home, where the broker keeps its root, as Node's os.userInfo().homedir resolves it:
+    the password entry of the effective user (libuv uses geteuid), the account's profile on Windows."""
     if windows:
-        return Path.home()
+        return Path(profile_directory())
     import pwd
     return Path(pwd.getpwuid(os.geteuid()).pw_dir)
 
 
-def policy_revision(home=account_home):
-    """SHA-256 of the broker's policy.json, or None while it cannot be read: a change drops the token."""
+def policy_revision(home=account_home, windows: bool = runner.WINDOWS):
+    """SHA-256 of the broker's policy.json, or None while it cannot be read as a regular, unlinked file of this
+    account without group or other access (the broker's own check): a change drops the token."""
     try:
-        return hashlib.sha256((home() / '.hermes' / 'github-broker' / 'policy.json').read_bytes()).hexdigest()
+        data = verified(home() / '.hermes' / 'github-broker' / 'policy.json', windows, OWNER_ONLY)
     except (OSError, KeyError):
         return None
+    return None if data is None else hashlib.sha256(data).hexdigest()
 
 
 def parse(stdout: bytes, code: int, request: dict, identity: str, now: float):
     """(token, expiry in epoch seconds, policy revision) of a complete, unexpired token.read answer to
-    `request`, None for transport-failed (transient), DENIED for anything else."""
+    `request`; None only for a non-zero exit with a valid broker error receipt (runner.receipt) of
+    transport-failed (transient); DENIED for anything else."""
+    if code != 0:
+        error = (runner.receipt(stdout, code, request, identity) or {}).get('error')
+        note(f'token.read failed: {error}' if error else 'token.read gave no valid answer')
+        return None if error == 'transport-failed' else DENIED
     try:
         answer = json.loads(stdout.decode('utf-8'))
     except ValueError:
         answer = None
-    error = answer.get('error') if isinstance(answer, dict) and answer.get('ok') is False else None
-    if isinstance(error, str) and error in ERRORS:
-        note(f'token.read failed: {error}')
-        return DENIED if error in REFUSALS else None
-    if not (code == 0 and isinstance(answer, dict) and set(answer) == FIELDS and answer['ok'] is True
+    if not (isinstance(answer, dict) and set(answer) == FIELDS and answer['ok'] is True
             and answer['operationId'] == request['operationId'] and answer['operation'] == 'token.read'
             and answer['runtime'] == identity and isinstance(answer['repositories'], list)
             and isinstance(answer['token'], str) and TOKEN.fullmatch(answer['token'])
@@ -264,24 +297,27 @@ def private(directory: Path, windows: bool = runner.WINDOWS, known=None):
     return key
 
 
-def verified(path: Path, windows: bool = runner.WINDOWS):
+def verified(path: Path, windows: bool = runner.WINDOWS, modes=PRIVATE):
     """The content of `path` when it is a regular, unlinked file that only this account can read (POSIX:
-    its own, mode exactly 0600), else None."""
+    its own, its mode one of `modes`), else None."""
     info = os.lstat(path)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or reparse(info):
         return None
-    if not windows and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+    if not windows and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) not in modes):
         return None
     with os.fdopen(os.open(path, os.O_RDONLY | NOFOLLOW | BINARY), 'rb') as stream:
         return stream.read(MAX_FILE)
 
 
-def replace(target: Path, data: bytes) -> None:
-    """Write `data` to `target` atomically through a new 0600 file (on Windows it inherits the directory's ACL)."""
+def replace(target: Path, data: bytes, check=None) -> None:
+    """Write `data` to `target` atomically through a new 0600 file (on Windows it inherits the directory's ACL);
+    `check`, when given, runs once the new file exists and before anything is written into it."""
     temp = target.with_name(f'.{target.name}.{uuid.uuid4().hex}.tmp')
     descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | BINARY, 0o600)
     try:
         with os.fdopen(descriptor, 'wb') as stream:
+            if check is not None:
+                check()
             stream.write(data)
         os.chmod(temp, 0o600)  # Exactly 0600 whatever the umask left.
         os.replace(temp, target)
@@ -326,8 +362,9 @@ def create(directory: Path, token: str, windows: bool = runner.WINDOWS) -> str:
 
     On Windows the generation takes the default mode (Python 3.13 turns mode 0o700 into its own ACL, which
     also grants administrators and SYSTEM), and restrict() makes this account its owner and only grantee
-    before the token is written, so its files inherit that single rule; the files are checked before the
-    generation is first handed out (SessionEnv.current).
+    before the token is written, so its files inherit that single rule. restrict() runs again once the empty
+    temporary file of hosts.yml exists and before the token is written into it; the files are checked again
+    before the generation is first handed out (SessionEnv.current).
     """
     name = f'g-{uuid.uuid4().hex}'
     generation = directory / name
@@ -336,7 +373,7 @@ def create(directory: Path, token: str, windows: bool = runner.WINDOWS) -> str:
         if windows:
             restrict(generation)
         replace(generation / 'config.yml', CONFIG)
-        replace(generation / 'hosts.yml', hosts(token))
+        replace(generation / 'hosts.yml', hosts(token), (lambda: restrict(generation)) if windows else None)
     except Exception:
         shutil.rmtree(generation, ignore_errors=True)
         raise
@@ -365,11 +402,22 @@ def encode(state: dict) -> bytes:
     return json.dumps(state, sort_keys=True).encode('utf-8')
 
 
+def real(path: Path, kind) -> bool:
+    """Whether `path` itself, never a link's target, is of `kind` (stat.S_ISDIR, stat.S_ISREG) and no reparse point."""
+    info = os.lstat(path)
+    return kind(info.st_mode) and not reparse(info)
+
+
 def placeholder(directory: Path, name: str) -> bool:
     """Whether generation `name` holds no token any more: its hosts.yml now holds the placeholder, or the
-    generation is gone (nothing to replace). False after any other failure, so the next call tries again."""
+    generation is gone (nothing to replace). False after any other failure, so the next call tries again;
+    nothing is written through a generation or hosts.yml that is a link or reparse point."""
+    generation = directory / name
     try:
-        replace(directory / name / 'hosts.yml', hosts(PLACEHOLDER))
+        if not (real(generation, stat.S_ISDIR) and real(generation / 'hosts.yml', stat.S_ISREG)):
+            note(f'{name} is no real generation; nothing is written through it')
+            return False
+        replace(generation / 'hosts.yml', hosts(PLACEHOLDER))
     except FileNotFoundError:
         note(f'{name} is gone; nothing to retire')
     except OSError as error:
@@ -437,7 +485,7 @@ class SessionEnv:
                 raise
             finally:  # Also after a failure, so the next mint waits RETRY seconds.
                 self.commit(directory, state, written, created)
-            return self.valid(directory, state, name)
+            return self.valid(directory, state, name, policy)
 
     def due(self, state: dict) -> bool:
         """Whether to mint now: the current generation is within REFRESH of its expiry (or there is none),
@@ -514,7 +562,13 @@ class SessionEnv:
             raise Refused('the policy changed before the hand-out')
         return name
 
-    def valid(self, directory: Path, state: dict, name):
-        """The generation `name` while its token is valid now, right before it is returned, else None. A
-        token valid here may still expire before gh first uses it."""
-        return directory / name if name is not None and self._clock() < state['live'][name] else None
+    def valid(self, directory: Path, state: dict, name, policy):
+        """The generation `name` while its token is valid now and the policy still hashes to `policy`, both
+        checked after the final state write, right before it is returned; else None (Refused on a policy
+        change: the next call sees another revision and mints again). A token valid here may still expire
+        before gh first uses it."""
+        if name is None:
+            return None
+        if self._policy() != policy:
+            raise Refused('the policy changed before the hand-out')
+        return directory / name if self._clock() < state['live'][name] else None
