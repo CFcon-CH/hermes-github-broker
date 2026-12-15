@@ -1,6 +1,6 @@
 name: github-broker
 version: "0.1.0"
-description: GitHub App broker tools. Each profile acts as its own bot on allowlisted public repositories; no gh, PAT or environment token is used.
+description: GitHub App broker tools. Each profile acts as its own bot on allowlisted public repositories; no PAT or environment token is used, and the agent's gh reads with the App's read-only token.
 author: CFcon-CH
 manifest_version: 2
 api_version: 1
@@ -49,3 +49,7 @@ config_schema:
     default: []
     label: Allowed checkout roots
     description: Optional absolute local directories. When set, github_branch_push accepts only a checkout inside one of them, judged from the path string before any filesystem access and again after resolving links (case-insensitive on Windows). Empty allows any local absolute checkout. A checkout path with a '..' component is always refused.
+  read_token:
+    type: bool
+    label: Read GitHub with the App token
+    description: Optional; default true when identity is not none. While true, every terminal subprocess of a session gets GH_CONFIG_DIR=<profile home>/github-broker-gh, whose hosts.yml holds a read-only installation token of this profile's App from the broker's token.read (minted again 5 minutes before its 1 hour expiry), and GH_HOST, GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN unset, so gh never uses the operator's login. Without a valid token hosts.yml holds a placeholder that is no credential and gh fails with HTTP 401. The policy must list token.read for the identity. false leaves gh alone.

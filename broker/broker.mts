@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { BrokerError, causeOf, fail, parseRequest } from './contract.mts';
+import { BrokerError, causeOf, fail, parseInput } from './contract.mts';
 import type { Cause, Operation, Runtime } from './contract.mts';
 import { canonicalRoot, loadPolicy } from './config.mts';
 import { readProtected } from './key-access.mts';
@@ -8,6 +8,7 @@ import { transport } from './transport.mts';
 import { ReceiptStore } from './receipt.mts';
 import type { Receipt } from './receipt.mts';
 import { botIdentity, HANDLERS, permissionsFor } from './operations.mts';
+import { readToken } from './read-token.mts';
 import type { Context, Dependencies } from './operations.mts';
 export type { Dependencies } from './operations.mts';
 export async function execute(runtime:Runtime, text:string, deps:Dependencies={}):Promise<Record<string,unknown>> {
@@ -16,7 +17,10 @@ export async function execute(runtime:Runtime, text:string, deps:Dependencies={}
   // Set only when the mutation step fails; it names why the outcome is unknown.
   let cause:Cause|undefined, failure:unknown;
   try {
-    const request=parseRequest(text), isVerify=request.operation==='verify', root=deps.root??canonicalRoot();
+    const request=parseInput(text), root=deps.root??canonicalRoot();
+    // No repository, no lock, no receipt: a read-only token for the runtime's policy repositories.
+    if (request.operation==='token.read') return await readToken(runtime,request,root,deps);
+    const isVerify=request.operation==='verify';
     const identity=await loadPolicy(root,runtime,request), repo=identity.repositories.find(r=>r.slug===request.repository)!;
     // Commit identity only: no key, no network, no receipt.
     if (request.operation==='identity') return {ok:true,operationId:request.operationId,runtime,repository:repo.slug,operation:'identity',...botIdentity(identity),bot:identity.botLogin};

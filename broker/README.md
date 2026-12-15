@@ -38,6 +38,7 @@ The binding does not authenticate arbitrary callers sharing the same OS account.
 | `run.cancel` | required runId |
 | `pr.merge` | required prNumber and sha (the PR head, 40 lowercase hex) |
 | `branch.delete` | required branch, sha (the branch head) and prNumber (a closed pull request of this branch) |
+| `token.read` | none, and no repository: `{"operationId":…,"operation":"token.read"}` |
 
 Each operation authenticates with exactly one installation-token permission set,
 and a token that carries anything else besides `metadata: read` is refused:
@@ -50,6 +51,7 @@ and a token that carries anything else besides `metadata: read` is refused:
 | `pr.update`, `pr.comment` | `pull_requests: write` |
 | `pr.ready` | `pull_requests: write`, `contents: write`, `actions: read`, `checks: read`, `statuses: read` |
 | `run.rerun`, `run.cancel` | `actions: write` |
+| `token.read` | `contents`, `issues`, `pull_requests`, `actions`, `checks`, `statuses`: all `read` |
 
 There is no auto-merge, force-push, tag push or `workflows` permission, and the
 only branch deletion is `branch.delete` of a closed pull request's head branch.
@@ -74,6 +76,22 @@ context plus exact field readback, not independent actor evidence in `issue.user
 Branch and base names are plain branch names of the same repository (no owner
 prefix, `..`, ref prefix or trailing dot); sha is 40 lowercase hex characters;
 draft and failedOnly are booleans. Pull request state is `open` or `closed`.
+
+`token.read` is the one operation that writes nothing and returns a secret. It
+requires `token.read` in the runtime's policy `operations` (version 2; else
+`policy-invalid` before the key is read), reads the selected key, checks the App
+(`GET /app`) and its installation (`GET /app/installations/<id>`, not suspended,
+granting every read permission), and mints one installation token with
+`repository_ids` set to every repository ID of the runtime's policy (each once) and
+the read permissions above. It refuses (`auth-refused`) a token that does not name
+its permissions, names any other permission or level besides `metadata: read`, is
+not `repository_selection: selected`, or does not list exactly the policy's
+repositories, each public under its policy slug; and one valid for 15 s or less. It
+takes no lock and writes no receipt, grant or file. The answer is
+`{"ok":true,"operationId":…,"operation":"token.read","runtime":…,"token":…,"expiresAt":<ISO 8601>,"repositories":[<slugs>]}`;
+installation tokens last about an hour. This token is the only secret the broker
+ever prints; the plugin puts it into the agent's `gh` configuration only (top-level
+README, "Read access for gh").
 
 `identity` returns `name` (the bot login) and `email`
 (`<botId>+<botLogin>@users.noreply.github.com`). A session commits with

@@ -29,6 +29,17 @@ class Context:
         self.tools[kwargs['name']] = kwargs
 
 
+class SessionContext(Context):
+    """A Hermes context with ctx.register_session_env."""
+
+    def __init__(self, settings):
+        super().__init__(settings)
+        self.session_env = []
+
+    def register_session_env(self, names, resolver):
+        self.session_env.append((names, resolver))
+
+
 def test_register_adds_one_tool_per_operation():
     ctx = Context({})
     load_root().register(ctx)
@@ -46,3 +57,13 @@ def test_registered_handlers_read_the_profile_settings_at_call_time():
         'ok': False, 'error': 'identity-not-configured'}
     ctx.settings['identity'] = 'claude'
     assert json.loads(handle({'repository': 'example/project'}))['error'] == 'invalid-request'
+
+
+def test_register_gives_gh_the_session_environment_where_hermes_offers_it():
+    ctx = SessionContext({'read_token': False})
+    module = load_root()
+    module.register(ctx)
+    [(names, resolver)] = ctx.session_env
+    assert names == ['GH_CONFIG_DIR', 'GH_HOST', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']
+    assert type(resolver).__name__ == 'SessionEnv' and resolver('session') == {}
+    assert list(ctx.tools) == list(TOOLS)

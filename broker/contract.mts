@@ -3,6 +3,11 @@ export const ISSUE_OPERATIONS = ['issue.create','issue.comment','issue.update'] 
 export const GITHUB_OPERATIONS = ['branch.push','pr.create','pr.update','pr.comment','run.rerun','run.cancel','pr.merge','branch.delete','pr.ready'] as const;
 export type IssueOperation = typeof ISSUE_OPERATIONS[number];
 export type Operation = IssueOperation | typeof GITHUB_OPERATIONS[number];
+/** Opt-in operations that write nothing: `token.read` mints a read-only token for every policy repository. */
+export const READ_OPERATIONS = ['token.read'] as const;
+export type PolicyOperation = Operation | typeof READ_OPERATIONS[number];
+/** A `token.read` request: no repository, it covers every repository of the runtime's policy. */
+export type ReadRequest = { operationId: string; operation: typeof READ_OPERATIONS[number] };
 export type Request = { operationId: string; repository: string; operation: Operation | 'verify' | 'identity'; issueNumber?: number; title?: string; body?: string; labels?: string[]; state?: 'open' | 'closed'; stateReason?: 'completed' | 'not_planned' | 'reopened';
   branch?: string; sha?: string; head?: string; base?: string; draft?: boolean; prNumber?: number; runId?: number; failedOnly?: boolean };
 // The fixed codes a receipt can carry. The plugin checks receipts against broker/receipt-codes.json,
@@ -68,10 +73,23 @@ const REQUIRED: Record<string, string[]> = {
   'issue.create':['title'], 'issue.comment':['issueNumber','body'], 'issue.update':['issueNumber'], 'branch.push':['branch','sha'], 'pr.create':['head','base','title'],
   'pr.update':['prNumber'], 'pr.comment':['prNumber','body'], 'run.rerun':['runId'], 'run.cancel':['runId'], 'pr.merge':['prNumber','sha'], 'branch.delete':['branch','sha','prNumber'], 'pr.ready':['prNumber','sha'],
 };
-export function parseRequest(text: string): Request {
+function parseObject(text: string): Record<string, unknown> {
   if (Buffer.byteLength(text) > 65536) fail('invalid-request');
-  let x: Record<string, unknown>;
-  try { x = object(JSON.parse(text)); } catch { return fail('invalid-request'); }
+  try { return object(JSON.parse(text)); } catch { return fail('invalid-request'); }
+}
+/** Any broker input: a `token.read` request, or a request that parseRequest accepts. */
+export function parseInput(text: string): Request | ReadRequest {
+  const x = parseObject(text);
+  if (x.operation !== 'token.read') return checkRequest(x);
+  exact(x, ['operationId', 'operation']);
+  if (!matches(x.operationId, UUID)) fail('invalid-request');
+  return { operationId: x.operationId.toLowerCase(), operation: 'token.read' };
+}
+/** A repository request; `token.read` is refused here (see parseInput). */
+export function parseRequest(text: string): Request {
+  return checkRequest(parseObject(text));
+}
+function checkRequest(x: Record<string, unknown>): Request {
   if (typeof x.operationId !== 'string' || !UUID.test(x.operationId) || !slug(x.repository)) fail('invalid-request');
   if (typeof x.operation !== 'string' || !Object.hasOwn(FIELDS, x.operation)) fail('invalid-request');
   exact(x, ['operationId', 'repository', 'operation', ...FIELDS[x.operation]]);

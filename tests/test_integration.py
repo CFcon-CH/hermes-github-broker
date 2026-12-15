@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from plugin import read_token, runner
 from plugin.runner import DEFAULT_BROKER_DIR, invoke
 
 NODE = shutil.which('node')
@@ -73,13 +74,13 @@ def home(tmp_path):
     return SimpleNamespace(path=home, broker_dir=str(bootstrap))
 
 
-def write_policy(home):
+def write_policy(home, operations=('issue.create',)):
     root = home / '.hermes' / 'github-broker'
-    (root / 'keys').mkdir(parents=True, mode=0o700)
+    (root / 'keys').mkdir(parents=True, mode=0o700, exist_ok=True)
     for directory in (home / '.hermes', root):
         os.chmod(directory, 0o700)
     claude = {'appId': 1, 'clientId': 'Iv.synthetic', 'botId': 101, 'botLogin': 'synthetic-claude[bot]',
-              'installationId': 2, 'keyRef': 'claude.pem', 'operations': ['issue.create'],
+              'installationId': 2, 'keyRef': 'claude.pem', 'operations': list(operations),
               'repositories': [{'slug': REPO, 'id': 3}]}
     policy = root / 'policy.json'
     policy.write_text(json.dumps({'version': 2, 'enabled': True, 'runtimes': {'claude': claude}}), encoding='utf-8')
@@ -132,3 +133,29 @@ def test_node_sees_only_the_constructed_environment(tmp_path, ambient):
     assert result['ok'] is True, result
     expected = ['SystemRoot', 'WINDIR'] if os.name == 'nt' else []
     assert json.loads(result['name']) == expected
+
+
+def token_read(broker_dir):
+    """The real broker's answer to the plugin's token.read request."""
+    argv, directory = runner.broker_argv('claude', NODE, broker_dir)
+    request = {'operationId': '550e8400-e29b-41d4-a716-446655440000', 'operation': 'token.read'}
+    code, stdout = runner.run_child(argv, json.dumps(request).encode(), str(directory), 60)
+    return code, json.loads(stdout)
+
+
+def test_token_read_is_refused_without_the_opt_in_and_reads_the_key_with_it(home, ambient):
+    write_policy(home.path)
+    assert token_read(home.broker_dir) == (1, {'ok': False, 'error': 'policy-invalid'})
+    write_policy(home.path, ('issue.create', 'token.read'))
+    # Admitted: the broker goes on to the selected key, which this synthetic home does not hold.
+    assert token_read(home.broker_dir) == (1, {'ok': False, 'error': 'key-access-denied'})
+    assert not (home.path / '.hermes' / 'github-broker' / 'receipts').exists()
+
+
+def test_the_session_environment_fails_closed_against_the_real_broker(home, tmp_path):
+    write_policy(home.path)
+    profile = tmp_path / 'profile'
+    resolver = read_token.SessionEnv(settings('claude', home.broker_dir), home=lambda: profile)
+    result = resolver('session')
+    assert result['GH_CONFIG_DIR'] == str(profile / read_token.DIRECTORY)
+    assert read_token.PLACEHOLDER in (profile / read_token.DIRECTORY / 'hosts.yml').read_text(encoding='utf-8')
