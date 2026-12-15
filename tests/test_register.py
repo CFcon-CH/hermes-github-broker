@@ -1,6 +1,7 @@
 """The plugin root loads as a package, as the Hermes loader does, and registers every tool."""
 import importlib.util
 import json
+import logging
 import sys
 
 from conftest import ROOT
@@ -67,3 +68,13 @@ def test_register_gives_gh_the_session_environment_where_hermes_offers_it():
     assert names == ['GH_CONFIG_DIR', 'GH_HOST', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']
     assert type(resolver).__name__ == 'SessionEnv' and resolver('session') == {}
     assert list(ctx.tools) == list(TOOLS)
+
+
+def test_read_token_without_the_session_hook_is_reported_as_unsupported(caplog):
+    caplog.set_level(logging.WARNING)
+    load_root().register(Context({'identity': 'claude'}))
+    [record] = caplog.records
+    assert record.levelno == logging.WARNING and 'unsupported mode' in record.getMessage()
+    caplog.clear()
+    load_root().register(Context({'identity': 'claude', 'read_token': False}))
+    assert caplog.records == []
