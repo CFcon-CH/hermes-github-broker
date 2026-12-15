@@ -401,7 +401,7 @@ then fails with HTTP 401), never through a generation or `hosts.yml` that is a l
 reparse point; a generation stays listed in `state.json`, and is tried again at the
 next call, until that write succeeded. It keeps the two small files and the directory: a child
 whose `GH_CONFIG_DIR` vanished would fall back to the keyring, so the plugin never
-removes a generation. Remove old `g-<id>` directories yourself only when no
+removes a published generation. Remove old `g-<id>` directories yourself only when no
 process started from a session can still use them.
 
 On Windows the plugin runs a fixed PowerShell script (by absolute path under

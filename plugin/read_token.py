@@ -65,12 +65,15 @@ ISO = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z')
 REVISION = re.compile(r'[0-9a-f]{64}')
 FIELDS = frozenset({'ok', 'operationId', 'operation', 'runtime', 'token', 'expiresAt', 'repositories',
                     'policyRevision'})
+# The keys of the broker's transport-failed answer to token.read (broker.mts: no operation ids, no cause).
+TRANSIENT = frozenset({'ok', 'error'})
 # Only transport-failed (a failure that may pass) keeps a still valid token. Every other outcome drops it at
 # once: each other broker error (provider-refused: GitHub refused the mint), a malformed or missing answer,
 # settings that start no broker and any unexpected failure of the mint.
 DENIED = (None, 0.0, None)
 # Version 1 of gh's config: gh runs no multi-account migration, which would move the token to the keyring.
 CONFIG = b'version: "1"\n'
+# The largest file read: the broker's own limit for policy.json (config.mts readProtected); a longer file is refused.
 MAX_FILE = 65536
 # The modes verified() takes: exactly 0600 for the resolver's own files; for the broker's policy.json any mode
 # without group or other bits, as the broker reads it (key-access.mts).
@@ -205,12 +208,21 @@ def policy_revision(home=account_home, windows: bool = runner.WINDOWS):
 
 def parse(stdout: bytes, code: int, request: dict, identity: str, now: float):
     """(token, expiry in epoch seconds, policy revision) of a complete, unexpired token.read answer to
-    `request`; None only for a non-zero exit with a valid broker error receipt (runner.receipt) of
-    transport-failed (transient); DENIED for anything else."""
+    `request`; None only for exit status 1 with exactly the broker's transport-failed answer to token.read,
+    {"ok":false,"error":"transport-failed"} (transient); DENIED for anything else."""
     if code != 0:
+        try:
+            failure = json.loads(stdout.decode('utf-8'))
+        except ValueError:
+            failure = None
+        if (code == 1 and isinstance(failure, dict) and set(failure) == TRANSIENT and failure['ok'] is False
+                and failure['error'] == 'transport-failed'):
+            note('token.read failed: transport-failed')
+            return None
         error = (runner.receipt(stdout, code, request, identity) or {}).get('error')
-        note(f'token.read failed: {error}' if error else 'token.read gave no valid answer')
-        return None if error == 'transport-failed' else DENIED
+        known = error and error != 'transport-failed'  # An extended transport-failed answer is no valid one.
+        note(f'token.read failed: {error}' if known else 'token.read gave no valid answer')
+        return DENIED
     try:
         answer = json.loads(stdout.decode('utf-8'))
     except ValueError:
@@ -298,15 +310,16 @@ def private(directory: Path, windows: bool = runner.WINDOWS, known=None):
 
 
 def verified(path: Path, windows: bool = runner.WINDOWS, modes=PRIVATE):
-    """The content of `path` when it is a regular, unlinked file that only this account can read (POSIX:
-    its own, its mode one of `modes`), else None."""
+    """The content of `path` when it is a regular, unlinked file of at most MAX_FILE bytes that only this
+    account can read (POSIX: its own, its mode one of `modes`), else None."""
     info = os.lstat(path)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or reparse(info):
         return None
     if not windows and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) not in modes):
         return None
     with os.fdopen(os.open(path, os.O_RDONLY | NOFOLLOW | BINARY), 'rb') as stream:
-        return stream.read(MAX_FILE)
+        data = stream.read(MAX_FILE + 1)
+    return data if len(data) <= MAX_FILE else None
 
 
 def replace(target: Path, data: bytes, check=None) -> None:
@@ -484,8 +497,13 @@ class SessionEnv:
                 state['current'] = None  # A generation that failed is never handed out again.
                 raise
             finally:  # Also after a failure, so the next mint waits RETRY seconds.
-                self.commit(directory, state, written, created)
-            return self.valid(directory, state, name, policy)
+                written = self.commit(directory, state, written, created)
+            try:
+                return self.valid(directory, state, name, policy)
+            except Refused:
+                state['current'] = None  # Durable: a later call with the stored revision mints again.
+                self.commit(directory, state, written)
+                raise
 
     def due(self, state: dict) -> bool:
         """Whether to mint now: the current generation is within REFRESH of its expiry (or there is none),
