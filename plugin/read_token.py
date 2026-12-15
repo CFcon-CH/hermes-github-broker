@@ -11,8 +11,8 @@ Fail closed: gh falls back to the operator's keyring login when its configuratio
 does a gh without GH_CONFIG_DIR. So the resolver always sets GH_CONFIG_DIR, and only to one of two places:
 the profile's directory once this call has written it and read it back as private and holding either a
 valid token or a fixed placeholder that is no credential (gh fails with HTTP 401), or REFUSED, a path gh
-cannot load at all (gh fails at start). The token stays in memory and in that owner-only file; it is never
-logged or returned.
+cannot load at all (gh fails at start). The token is kept only in that owner-only file; it is never logged
+or returned.
 
 ``hosts.yml`` is also the cache that every Hermes process of the profile shares: its first line, a YAML
 comment, records the token's expiry, the next mint attempt and a revision of the settings and the broker's
