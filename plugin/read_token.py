@@ -99,7 +99,7 @@ def private(directory: Path, windows: bool = runner.WINDOWS) -> bool:
     """`directory` is a real directory (no link or junction) and, on POSIX, owned by this account and owner-only.
 
     On Windows the directory inherits the profile home's ACL (README). A POSIX directory of this account
-    with wider modes is narrowed to 0700; one of another account is refused.
+    is set to 0700; one of another account is refused.
     """
     info = os.lstat(directory)
     if not stat.S_ISDIR(info.st_mode) or JUNCTION(directory):
@@ -108,8 +108,7 @@ def private(directory: Path, windows: bool = runner.WINDOWS) -> bool:
         return True
     if info.st_uid != os.geteuid():
         return False
-    if stat.S_IMODE(info.st_mode) != 0o700:
-        os.chmod(directory, 0o700)
+    os.chmod(directory, 0o700)  # Owner-only whatever it was: this account owns it.
     return True
 
 
