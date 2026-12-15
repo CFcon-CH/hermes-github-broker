@@ -232,6 +232,17 @@ def test_the_policy_revision_is_the_hash_of_the_broker_policy(tmp_path):
     assert read_token.policy_revision(unknown) is None
 
 
+def test_a_policy_over_the_broker_limit_is_refused_not_hashed_in_part(tmp_path):
+    root = tmp_path / '.hermes' / 'github-broker'
+    root.mkdir(parents=True)
+    limit = 65536  # config.mts: readProtected(root, 'policy.json', 65536)
+    assert read_token.MAX_FILE == limit
+    (root / 'policy.json').write_bytes(b'a' * limit)
+    assert read_token.policy_revision(lambda: tmp_path, windows=True) == hashlib.sha256(b'a' * limit).hexdigest()
+    (root / 'policy.json').write_bytes(b'a' * limit + b'b')  # One byte over: no hash of its first 65536 bytes.
+    assert read_token.policy_revision(lambda: tmp_path, windows=True) is None
+
+
 @pytest.mark.parametrize('mode, readable', [(0o600, True), (0o400, True), (0o700, True), (0o640, False),
                                             (0o602, False), (0o620, False)])
 def test_the_policy_is_read_with_the_broker_mode_check(tmp_path, monkeypatch, mode, readable):
@@ -486,6 +497,26 @@ def test_a_policy_changed_after_the_final_state_write_is_refused_and_minted_agai
     assert second != REFUSED and len(env.child.calls) == 2 and stored(env)['current'] == Path(second).name
 
 
+def test_a_refusal_after_the_final_state_write_is_durable_when_the_policy_reverts(env, monkeypatch, caplog):
+    original = SessionEnv.commit
+
+    def commit(self, directory, state, written, created=None):
+        data = original(self, directory, state, written, created)
+        if state['current'] is not None:  # The final write named the new generation; now the policy changes.
+            env.child.policy = CHANGED
+        return data
+    monkeypatch.setattr(SessionEnv, 'commit', commit)
+    assert env.resolve() == REFUSED and len(env.child.calls) == 1
+    assert stored(env)['current'] is None
+    monkeypatch.setattr(SessionEnv, 'commit', original)
+    env.child.policy = POLICY  # Back to the stored revision: the refused generation is not handed out again.
+    resolver = env.make()
+    assert resolver('s')['GH_CONFIG_DIR'] == REFUSED and len(env.child.calls) == 1  # Within RETRY: no mint.
+    env.clock.now = NOW + RETRY
+    second = resolver('s')['GH_CONFIG_DIR']
+    assert second != REFUSED and len(env.child.calls) == 2 and stored(env)['current'] == Path(second).name
+
+
 def test_retirement_writes_nothing_through_a_generation_that_is_no_real_one(env, tmp_path, caplog):
     first = Path(env.resolve())
     env.child.reply = lambda request: TRANSPORT
@@ -684,12 +715,14 @@ def test_only_transport_failed_is_transient(error, expected):
 
 @pytest.mark.parametrize('code, edit, expected', [
     (1, {}, None),
-    (1, {'operationId': 'ID', 'runtime': 'claude', 'operation': 'token.read', 'cause': 'http-5xx'}, None),
+    (1, {'operationId': 'ID', 'runtime': 'claude', 'operation': 'token.read', 'cause': 'http-5xx'}, DENIED),
+    (1, {'operationId': 'ID'}, DENIED), (1, {'cause': 'http-5xx'}, DENIED), (1, {'extra': 1}, DENIED),
+    (2, {}, DENIED), (-1, {}, DENIED), (1, {'ok': 0}, DENIED), (1, {'error': 'Transport-failed'}, DENIED),
     (0, {}, DENIED), (2, {'ok': True}, DENIED), (1, {'ok': None}, DENIED), (1, {'ok': 'false'}, DENIED),
     (1, {'operationId': str(uuid.uuid4())}, DENIED), (1, {'runtime': 'codex'}, DENIED),
     (1, {'operation': 'identity'}, DENIED), (1, {'reason': 'no-such-reason'}, DENIED), (1, {'runtime': 7.5}, DENIED),
 ])
-def test_a_transient_failure_needs_a_failing_exit_and_a_whole_error_receipt(caplog, code, edit, expected):
+def test_a_transient_failure_needs_exit_one_and_exactly_the_broker_error(caplog, code, edit, expected):
     request = {'operationId': str(uuid.uuid4()), 'operation': 'token.read'}
     edit = {key: request['operationId'] if value == 'ID' else value for key, value in edit.items()}
     stdout = json.dumps({'ok': False, 'error': 'transport-failed', **edit}).encode()
@@ -697,6 +730,7 @@ def test_a_transient_failure_needs_a_failing_exit_and_a_whole_error_receipt(capl
     logged = 'token.read failed: transport-failed' if expected is None else 'token.read gave no valid answer'
     assert messages(caplog) == [f'github-broker: read_token: {logged}']
     assert read_token.parse(b'transport-failed', 1, request, 'claude', NOW) == DENIED
+    assert read_token.parse(b'[]', 1, request, 'claude', NOW) == DENIED
 
 
 def test_a_token_answer_needs_exit_zero_and_one_json_object():
