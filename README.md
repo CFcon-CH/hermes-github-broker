@@ -283,8 +283,8 @@ the identity's `operations`, writes nothing (no receipt, no lock), and answers
 `{"ok":true,"operationId":…,"operation":"token.read","runtime":…,"token":…,"expiresAt":…,"repositories":[…],"policyRevision":…}`,
 where `policyRevision` is the SHA-256 of the `policy.json` bytes the mint was checked
 against. GitHub refusing the mint (HTTP 401, 403, 404, a redirect, which is never
-followed, or any other unexpected answer) is `provider-refused`; only a failure that may pass (network, timeout, HTTP 429 or
-5xx) is `transport-failed`.
+followed, or any other unexpected answer) is `provider-refused`; only a failure that
+may pass (network, timeout, HTTP 429 or 5xx) is `transport-failed`.
 The token lives about an hour and is the broker's only output that contains a secret.
 
 The plugin hands it to the agent's `gh` through Hermes' `ctx.register_session_env`:
@@ -400,8 +400,9 @@ On Windows the plugin runs a fixed PowerShell script (by absolute path under
 process, and for each new generation twice: before its token is written and again,
 files included, before it is first handed out. The script refuses a reparse point,
 makes your account the owner and the only grantee of the directory, inheritance cut,
-and checks that every file in it is owned by your account and holds only that rule,
-inherited. It reads and writes only the owner and access sections
+makes your account the owner of every file in it (an elevated account creates files
+owned by Administrators), and checks that every file reads back owned by your account
+and holding only that rule, inherited. It reads and writes only the owner and access sections
 (`GetAccessControl`, `SetAccessControl`), so a standard account without
 `SeSecurityPrivilege` can run it. A directory that cannot be set so, or holds a file
 with another owner or rule, is refused (refused path); the log names the failing step

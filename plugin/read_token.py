@@ -80,8 +80,9 @@ POWERSHELL = runner.SYSTEM_ROOT + '\\System32\\WindowsPowerShell\\v1.0\\powershe
 # The script's answer on failure: a fixed step name, or an exception's type and HRESULT, never a message.
 REASON = re.compile(r'refused:[A-Za-z0-9_.+:-]{1,200}')
 # Fixed script, the directory on stdin: a real directory (no reparse point) whose owner and only access
-# rule become this account, with inheritance cut, then read back; every file in it must be owned by this
-# account and hold that rule alone, inherited (the files written into it). It names the failing step, never
+# rule become this account, with inheritance cut, then read back; every file in it becomes owned by this
+# account (an elevated account creates files owned by Administrators) and must read back so, holding that
+# rule alone, inherited (the files written into it). It names the failing step, never
 # a path or message. It reads and writes only the owner and access sections (GetAccessControl and
 # SetAccessControl): Get-Acl and Set-Acl may touch the SACL, which needs SeSecurityPrivilege.
 RESTRICT_SCRIPT = r'''
@@ -93,6 +94,8 @@ try {
   $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
   $wanted = New-Object Security.AccessControl.DirectorySecurity
   $wanted.SetSecurityDescriptorSddlForm("O:${me}D:P(A;OICI;FA;;;${me})", 'Owner, Access')
+  $fileOwner = New-Object Security.AccessControl.FileSecurity
+  $fileOwner.SetOwner([Security.Principal.SecurityIdentifier]$me)
   # Not Set-Acl: it rewrites the whole descriptor, SACL included, and needs SeSecurityPrivilege, which a
   # standard account lacks. SetAccessControl writes only the owner and access sections set above.
   $item.SetAccessControl($wanted)
@@ -104,6 +107,7 @@ try {
   foreach ($rule in $rules) { if ($rule.IdentityReference.Value -ne $me -or [int]$rule.AccessControlType -ne 0) { throw 'foreign-rule' } }
   foreach ($file in @(Get-ChildItem -LiteralPath $path -Force -File)) {
     if (([int]$file.Attributes -band 1024) -ne 0) { throw 'file-reparse' }
+    $file.SetAccessControl($fileOwner)
     $fileAcl = $file.GetAccessControl('Owner, Access')
     if ($fileAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $me) { throw 'file-owner' }
     $fileRules = @($fileAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
