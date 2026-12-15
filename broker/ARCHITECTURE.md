@@ -7,6 +7,7 @@ flowchart LR
   qwen[Constant Qwen CLI] --> contract
   contract --> policy[Canonical default-off runtime policy]
   policy -->|identity| commit[Bot name and noreply email, no key or network]
+  policy -->|token.read opt-in| read[Key, App and installation checks, one read-only token for every policy repository, no receipt]
   policy --> mode{Operation}
   mode -->|mutation| admission[Exclusive durable operation admission]
   mode -->|verify| snapshot[Protected existing snapshot, no lock or state writes]
@@ -91,6 +92,11 @@ the push's one grant file (created by `receipt.mts` under the lock for the push'
 duration, holding only the SHA-256 of a nonce that the broker passes in its git
 child's environment alone) with the nonce it finds there, and writes the `contents: write` token only to git's pipe. The broker process never sees that
 token; the helper never sees the broker's.
+`read-token.mts` serves `token.read` before any receipt store exists: policy (the
+runtime must list `token.read`), key, then `authenticateRead` in `auth.mts`, which
+shares the App, installation and token checks with the per-operation path and asks
+for one read-only token for every policy repository, three requests in all. It holds
+no lock and writes nothing; its token is the broker's only output that carries a secret.
 `contract.mts` owns strict input and fixed errors; `config.mts` selects canonical
 policy (schema 1 for issue operations, schema 2 for every operation and the
 allowed author bots) and validates runtime/repository scope. The separate repository

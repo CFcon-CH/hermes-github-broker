@@ -10,6 +10,11 @@ performs exactly one GitHub write, reads it back and returns a JSON receipt.
 There is no fallback to `gh`, personal access tokens, OAuth or `GH_TOKEN` /
 `GITHUB_TOKEN`; the plugin strips those variables from the broker's environment.
 
+For reading GitHub (`gh pr view`, `gh api` GETs, `gh run view`, PR and CI status)
+the agent's own `gh` uses a short-lived, read-only installation token of the
+profile's App for the repositories of its policy, minted by the broker's opt-in
+`token.read`, never the operator's `gh` login (see [Read access for gh](#read-access-for-gh)).
+
 - Public github.com repositories only, listed per identity in a local policy.
 - No repository creation, no force push, no tag push, no `workflows` permission,
   no auto-merge.
@@ -53,6 +58,9 @@ Every tool takes `repository` (`owner/name`). Write tools get a fresh UUID v4
 | `github_run_rerun` | `run.rerun` | required `runId`; optional `failedOnly` |
 | `github_run_cancel` | `run.cancel` | required `runId` |
 | `github_branch_delete` | `branch.delete` | required `branch`, `sha` (the branch head), `prNumber` (a closed PR of that branch) |
+
+`token.read` has no tool: its token goes only into the configuration of the agent's
+`gh` (see [Read access for gh](#read-access-for-gh)), never to the model.
 
 A tool returns the broker's receipt, for example
 `{"ok":true,"operationId":"…","runtime":"claude","repository":"example/project","issueNumber":7,"targetId":90,"status":"verified","attribution":"bot-author","bot":"example-claude-app[bot]"}`,
@@ -172,7 +180,8 @@ placeholders:
       "installationId": 3000001,
       "keyRef": "claude.pem",
       "operations": ["issue.create", "issue.comment", "issue.update", "branch.push", "pr.create",
-                     "pr.update", "pr.comment", "pr.ready", "pr.merge", "run.rerun", "run.cancel", "branch.delete"],
+                     "pr.update", "pr.comment", "pr.ready", "pr.merge", "run.rerun", "run.cancel", "branch.delete",
+                     "token.read"],
       "allowedAuthorBotIds": [2000001],
       "repositories": [
         {
@@ -190,6 +199,9 @@ placeholders:
 
 - `version` 1 admits the issue operations only; version 2 admits all of them.
 - `operations` lists what this identity may do; `identity` and `verify` need no listing.
+- Add `token.read` (version 2) to `operations` so the agent's `gh` can read the
+  identity's repositories with the App's read-only token. Without it every `gh` call of
+  the agent fails with HTTP 401 while `read_token` is on (the default with an identity).
 - `allowedAuthorBotIds` (optional, version 2): bot IDs of configured identities
   whose commits this identity may push and whose closed PR branches it may
   delete; default its own bot.
@@ -223,6 +235,7 @@ plugins:
         broker_dir: ""          # optional: absolute path; empty uses the shipped broker/
         timeout_seconds: 300    # optional: broker execution deadline, 1 to 3600
         checkout_roots: []      # optional: absolute directories that must hold every push checkout
+        read_token: true        # optional: default true when identity is not none; false leaves gh alone
 ```
 
 `node_path` is required: pin the Node.js the broker runs with (`command -v node`,
@@ -246,7 +259,77 @@ Two profiles with the same identity act as the same bot.
 
 Call `github_identity` with a configured repository. It reads only the policy and
 returns the bot's name and email; then try a harmless write such as
-`github_issue_comment` on a test issue.
+`github_issue_comment` on a test issue. With `token.read` listed, let the agent run
+`gh auth status` (it names `<profile home>/github-broker-gh/hosts.yml`) and
+`gh pr list --repo <owner>/<name>` in its terminal.
+
+## Read access for gh
+
+The broker operation `token.read` (all three entrypoints) mints one installation
+token with exactly `contents`, `issues`, `pull_requests`, `actions`, `checks` and
+`statuses` read (plus GitHub's implicit `metadata: read`) for exactly the
+repositories of the identity's policy, not the whole installation, and refuses a
+token that names other permissions or other repositories. It needs `token.read` in
+the identity's `operations`, writes nothing (no receipt, no lock), and answers
+`{"ok":true,"operationId":…,"operation":"token.read","runtime":…,"token":…,"expiresAt":…,"repositories":[…]}`.
+The token lives about an hour and is the broker's only output that contains a secret.
+
+The plugin hands it to the agent's `gh` through Hermes' `ctx.register_session_env`:
+every subprocess a session starts (terminal foreground and background,
+`execute_code`'s `terminal()`) gets
+
+- `GH_CONFIG_DIR=<profile home>/github-broker-gh` (owner-only, `0700`; its
+  `hosts.yml` is `0600`), whose `hosts.yml` holds the token for `github.com` and whose
+  `config.yml` pins gh's config version, so gh runs no migration;
+- `GH_HOST`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` unset, which Hermes
+  otherwise passes through and which would point gh at another login.
+
+The plugin keeps the token in memory, mints it again five minutes before it expires
+(at the next subprocess start) and waits a minute after a failed mint. It never logs
+the token or returns it to a tool.
+
+Why a file and not `GH_TOKEN`: Hermes removes `GH_TOKEN` and `GITHUB_TOKEN` from
+every value a plugin's session resolver returns (Tier 1 credentials,
+`terminal_backends/local.py` `_inject_session_context_env` with
+`terminal_backends/local_env_policy.py` `_ALWAYS_STRIP_KEYS`), and
+`terminal.env_passthrough` cannot bring a Tier 1 name back. `GH_CONFIG_DIR` passes.
+No Hermes configuration is needed beyond a Hermes that has `ctx.register_session_env`;
+on an older Hermes the plugin registers its tools only and gh keeps whatever login
+it finds.
+
+Fail closed: without a valid token (no `token.read` in the policy, a refused or
+failed mint, an expired token, identity `none` with `read_token: true`) `hosts.yml`
+holds the fixed placeholder `hermes-github-broker-no-token` and gh fails with
+HTTP 401. It never holds no token: gh then falls back to an unkeyed token in the OS
+keyring, which is where `gh auth login` stores the operator's login (cli/cli
+`internal/config/config.go`, `ActiveToken`). The plugin writes nothing into a
+`github-broker-gh` that is a link or junction or (POSIX) belongs to another account;
+gh then reads whatever that path holds. On Windows the directory inherits the profile
+home's ACL (normally your account, SYSTEM and Administrators); the plugin sets no ACL.
+
+`git` is not affected: public repositories need no credential to fetch, and writes go
+through the broker. A `gh` set up as git's credential helper (`gh auth setup-git`)
+answers with the read-only token.
+
+### Kanban PR acceptance
+
+Hermes' kanban completion gate (`hermes_cli/kanban_pr_acceptance.py`) runs `gh api`
+outside the agent's session, as the card's assignee profile, with `GH_TOKEN`,
+`GITHUB_TOKEN` and `GH_CONFIG_DIR` taken from that profile's own `.env` and secret
+sources. To make it read with the App token too, set in the profile's `.env`:
+
+```sh
+GH_CONFIG_DIR=<profile home>/github-broker-gh
+```
+
+and set no `GH_TOKEN` or `GITHUB_TOKEN` there (gh prefers them). The gate then reads
+the same `hosts.yml`. Limits, not verified against a live App: the file is refreshed
+only when a session of that profile starts a subprocess, so a gate that runs more than
+an hour after the last one reads an expired token and fails with HTTP 401 (the gate
+reports an authentication failure, it never falls back); and the gate's GraphQL query
+reads the base branch's `branchProtectionRule`, which GitHub may refuse to an App
+without `administration: read` (the token has none). The `.env` value also applies to
+Hermes' own `gh` calls for that profile.
 
 ## Security notes
 
@@ -262,6 +345,12 @@ returns the bot's name and email; then try a harmless write such as
   [broker/README.md](broker/README.md), "Residuals of `branch.push`").
 - Repository content, policy and receipts are trusted local state; requests from
   the agent never widen the policy. Private repositories are refused.
+- `token.read` is the only broker output with a secret: a read-only installation
+  token of about an hour for the identity's policy repositories. The agent can read
+  it (it is in the agent's `GH_CONFIG_DIR`) and use it for an hour against those
+  public repositories, which it can read anyway; it cannot write with it. The file is
+  owner-only, so another OS account cannot read it; any process of the same account
+  can, like the App key.
 - The plugin passes no command-line arguments to the broker (the broker refuses
   any) and uses no shell. It starts Node by absolute path with a constructed
   environment, never the inherited one: nothing on POSIX, and `SystemRoot` and
@@ -285,6 +374,9 @@ npm test            # node --test with c8, 100 % lines, branches, functions and 
 python -m pip install pytest pytest-cov
 python -m pytest    # 100 % line and branch coverage of __init__.py and plugin/
 ```
+
+The plugin tests also run the real GitHub CLI (`gh` on `PATH`, as on GitHub's runners)
+to show that it reads the published token and, without one, the placeholder.
 
 The Python end-to-end tests run the real broker with a synthetic OS account home.
 The plugin forwards no `NODE_OPTIONS`, so each test sets `broker_dir` to its own

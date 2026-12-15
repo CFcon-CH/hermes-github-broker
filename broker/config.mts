@@ -1,12 +1,12 @@
 import path from 'node:path';
 import os from 'node:os';
-import { exact, fail, GITHUB_OPERATIONS, ISSUE_OPERATIONS, object, positive, slug } from './contract.mts';
-import type { Operation, Request, Runtime } from './contract.mts';
+import { exact, fail, GITHUB_OPERATIONS, ISSUE_OPERATIONS, object, positive, READ_OPERATIONS, slug } from './contract.mts';
+import type { PolicyOperation, ReadRequest, Request, Runtime } from './contract.mts';
 import { readProtected } from './key-access.mts';
 /** A repository's opt-in to pr.merge: the one merge method the broker sends. */
 const MERGE_METHODS = ['rebase','squash','merge'] as const;
 export type MergePolicy = {method:typeof MERGE_METHODS[number]};
-export type Identity = { appId:number; clientId:string; botId:number; botLogin:string; installationId:number; keyRef:string; operations:Operation[]; repositories:{slug:string; id:number; moduleLabels?:string[]; merge?:MergePolicy; ready?:{workflowId:number}}[];
+export type Identity = { appId:number; clientId:string; botId:number; botLogin:string; installationId:number; keyRef:string; operations:PolicyOperation[]; repositories:{slug:string; id:number; moduleLabels?:string[]; merge?:MergePolicy; ready?:{workflowId:number}}[];
   allowedAuthorBotIds?:number[]; authorEmails?:string[] };
 export function canonicalRoot(): string {
   try { return path.join(os.userInfo().homedir, '.hermes', 'github-broker'); }
@@ -29,14 +29,15 @@ export const noreply = (botId:number, botLogin:string) => `${botId}+${botLogin}@
  * Version 1 admits the issue operations only. Version 2 adds the push, pull
  * request and run operations, `identity`, and an optional allowedAuthorBotIds per
  * runtime: the configured bots whose commits that runtime may push (default: its own),
- * and separate optional per-repository `merge` and `ready` opt-ins.
+ * separate optional per-repository `merge` and `ready` opt-ins, and the opt-in
+ * `token.read`, which names no repository and covers all of the runtime's.
  */
-export function validatePolicy(value: unknown, runtime: Runtime, request: Request): Identity {
+export function validatePolicy(value: unknown, runtime: Runtime, request: Request | ReadRequest): Identity {
   try {
     const p = object(value); exact(p, ['version','enabled','runtimes']);
     if (p.enabled !== true) fail('policy-disabled');
     if (p.version !== 1 && p.version !== 2) fail('policy-invalid');
-    const v2 = p.version === 2, admitted: readonly string[] = v2 ? [...ISSUE_OPERATIONS, ...GITHUB_OPERATIONS] : ISSUE_OPERATIONS;
+    const v2 = p.version === 2, admitted: readonly string[] = v2 ? [...ISSUE_OPERATIONS, ...GITHUB_OPERATIONS, ...READ_OPERATIONS] : ISSUE_OPERATIONS;
     const runtimes = object(p.runtimes); exact(runtimes, ['claude','codex','qwen']);
     for (const v of Object.values(runtimes)) {
       const i = object(v); exact(i,['appId','clientId','botId','botLogin','installationId','keyRef','operations','repositories',...(v2?['allowedAuthorBotIds']:[])]);
@@ -56,16 +57,20 @@ export function validatePolicy(value: unknown, runtime: Runtime, request: Reques
       if (ids !== undefined && (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length || ids.some(id => !values.some(o => o.botId === id)))) fail('policy-invalid');
     }
     const selected = runtimes[runtime] as Identity | undefined;
-    const entry = selected?.repositories.find(r => r.slug === request.repository);
-    if (!selected || !entry) fail('policy-invalid');
+    if (!selected) fail('policy-invalid');
+    const authors = (selected.allowedAuthorBotIds ?? [selected.botId]).map(id => values.find(o => o.botId === id)!);
+    const result = {...selected, authorEmails: authors.map(o => noreply(o.botId, o.botLogin).toLowerCase())};
+    // Version 1 admits no token.read in operations, so the listing alone is its opt-in.
+    if (request.operation === 'token.read') return selected.operations.includes('token.read') ? result : fail('policy-invalid');
+    const entry = selected.repositories.find(r => r.slug === request.repository);
+    if (!entry) fail('policy-invalid');
     if (request.operation === 'identity' ? !v2 : request.operation !== 'verify' && !selected.operations.includes(request.operation)) fail('policy-invalid');
     if (request.operation === 'pr.merge' && !entry.merge) fail('policy-invalid');
     if (request.operation === 'pr.ready' && (!entry.ready || selected.repositories.filter(r => r.slug === entry.slug).length !== 1)) fail('policy-invalid');
-    const authors = (selected.allowedAuthorBotIds ?? [selected.botId]).map(id => values.find(o => o.botId === id)!);
-    return {...selected, authorEmails: authors.map(o => noreply(o.botId, o.botLogin).toLowerCase())};
+    return result;
   } catch (e) { if (e instanceof Error && e.message === 'policy-disabled') throw e; fail('policy-invalid'); }
 }
-export async function loadPolicy(root: string, runtime: Runtime, request: Request): Promise<Identity> {
+export async function loadPolicy(root: string, runtime: Runtime, request: Request | ReadRequest): Promise<Identity> {
   try { return validatePolicy(JSON.parse((await readProtected(root, 'policy.json', 65536)).toString('utf8')), runtime, request); }
   catch (e) { if (e instanceof Error && ['policy-invalid','policy-disabled'].includes(e.message)) throw e; return fail('policy-disabled'); }
 }

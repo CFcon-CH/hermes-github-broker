@@ -287,6 +287,15 @@ def run_child(argv: list, data: bytes, cwd: str, timeout: int, windows: bool = W
     return code, outcome[0]
 
 
+def broker_argv(identity: str, node_setting: str, broker_setting: str):
+    """([node, entrypoint], broker directory) of an identity, both resolved to existing local paths, or None."""
+    broker_dir, node = local_path(broker_setting, 'dir'), local_path(node_setting, 'file')
+    script = broker_dir and local_path(str(broker_dir / f'github-{identity}.mts'), 'file')
+    if not script or not node:
+        return None
+    return [str(node), str(script)], broker_dir
+
+
 def prepare(tool: str, args, get_config):
     """(argv, working directory, identity, request, its bytes, timeout) of a valid call, or the plugin's refusal."""
     identity, node_setting, broker_setting, timeout, roots = settings(get_config)
@@ -310,11 +319,11 @@ def prepare(tool: str, args, get_config):
     checkout = checkout_path(args['checkout'], roots) if 'checkout' in allowed else None
     if 'checkout' in allowed and checkout is None:
         return refusal('invalid-request')
-    broker_dir, node = local_path(broker_setting, 'dir'), local_path(node_setting, 'file')
-    script = broker_dir and local_path(str(broker_dir / f'github-{identity}.mts'), 'file')
-    if not script or not node:
+    located = broker_argv(identity, node_setting, broker_setting)
+    if located is None:
         return refusal('broker-unavailable')
-    return [str(node), str(script)], str(checkout or broker_dir), identity, request, data, timeout
+    argv, broker_dir = located
+    return argv, str(checkout or broker_dir), identity, request, data, timeout
 
 
 def invoke(tool: str, args, get_config) -> str:
