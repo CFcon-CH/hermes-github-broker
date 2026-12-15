@@ -155,7 +155,8 @@ def test_token_read_is_refused_without_the_opt_in_and_reads_the_key_with_it(home
 def test_the_session_environment_fails_closed_against_the_real_broker(home, tmp_path):
     write_policy(home.path)
     profile = tmp_path / 'profile'
-    resolver = read_token.SessionEnv(settings('claude', home.broker_dir), home=lambda: profile)
+    resolver = read_token.SessionEnv(settings('claude', home.broker_dir), home=lambda: profile,
+                                     policy=lambda: read_token.policy_revision(lambda: home.path))
     result = resolver('session')
     assert result['GH_CONFIG_DIR'] == str(profile / read_token.DIRECTORY)
     assert read_token.PLACEHOLDER in (profile / read_token.DIRECTORY / 'hosts.yml').read_text(encoding='utf-8')
