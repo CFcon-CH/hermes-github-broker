@@ -98,6 +98,8 @@ export function transport(fetcher: typeof fetch = fetch, limit = 10): Http {
     // without a detail: an answer that is JSON but not an object.
     if (failure instanceof BrokerError) return broken(failure.detail ?? 'bad-json');
     if (failure instanceof SyntaxError) return broken('bad-json');
+    // redirect:'error' makes fetch reject a 3xx without following it: a TypeError caused by 'unexpected redirect'.
+    if (failure instanceof TypeError && (failure.cause as Error | undefined)?.message === 'unexpected redirect') return broken('redirect');
     return broken(timedOut ? 'timeout' : 'network');
   };
 }
