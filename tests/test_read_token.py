@@ -517,6 +517,67 @@ def test_a_refusal_after_the_final_state_write_is_durable_when_the_policy_revert
     assert second != REFUSED and len(env.child.calls) == 2 and stored(env)['current'] == Path(second).name
 
 
+def withdraw_writes(monkeypatch, real, armed=(True,)):
+    """While `armed[0]`, make every state write fail, and the hosts.yml writes too unless `real`; returns the
+    original read_token.replace."""
+    original = read_token.replace
+
+    def replace(target, data, check=None):
+        if armed[0] and (target.name == read_token.STATE or not real):
+            raise PermissionError('refused')
+        return original(target, data, check)
+    monkeypatch.setattr(read_token, 'replace', replace)
+    return original
+
+
+def test_a_refusal_whose_clearing_write_fails_withdraws_the_generation(env, monkeypatch, caplog):
+    first = Path(env.resolve())
+    env.child.policy = CHANGED  # Another revision clears the current generation; that state write fails.
+    original = withdraw_writes(monkeypatch, real=True)
+    assert env.resolve() == REFUSED and len(env.child.calls) == 1
+    assert stored(env)['current'] == first.name and hosts_token(first) == PLACEHOLDER
+    monkeypatch.setattr(read_token, 'replace', original)
+    env.child.policy = POLICY  # The old policy returns: the state still names the generation, which holds no token.
+    assert env.make()('s')['GH_CONFIG_DIR'] == REFUSED and stored(env)['current'] is None
+    assert len(env.child.calls) == 1
+    assert messages(caplog)[-1] == f'github-broker: read_token: {first.name} does not read back'
+    env.clock.now = NOW + RETRY  # The next call mints a new generation.
+    second = env.make()('s')['GH_CONFIG_DIR']
+    assert second not in (REFUSED, str(first)) and hosts_token(second) == TOKEN and len(env.child.calls) == 2
+
+
+def test_a_post_commit_refusal_whose_clearing_write_fails_withdraws_the_generation(env, monkeypatch, caplog):
+    armed, commit = [False], SessionEnv.commit
+    withdraw_writes(monkeypatch, real=True, armed=armed)
+
+    def final(self, directory, state, written, created=None):
+        data = commit(self, directory, state, written, created)
+        if state['current'] is not None:  # The final write named the new generation; now the policy changes.
+            env.child.policy = CHANGED
+            armed[0] = True  # And the write that clears it fails.
+        return data
+    monkeypatch.setattr(SessionEnv, 'commit', final)
+    assert env.resolve() == REFUSED and len(env.child.calls) == 1
+    (name,) = generations(env)
+    assert stored(env)['current'] == name and hosts_token(env.directory / name) == PLACEHOLDER
+    assert messages(caplog) == ['github-broker: read_token: publication failed (PermissionError)']
+    armed[0] = False
+    env.child.policy = POLICY  # The old policy returns: a second resolver does not hand out the old generation.
+    assert env.make()('s')['GH_CONFIG_DIR'] == REFUSED and stored(env)['current'] is None
+    assert len(env.child.calls) == 1
+
+
+def test_a_generation_that_cannot_be_withdrawn_is_logged_and_refused(env, monkeypatch, caplog):
+    first = Path(env.resolve())
+    env.child.policy = CHANGED
+    withdraw_writes(monkeypatch, real=False)
+    assert env.resolve() == REFUSED and hosts_token(first) == TOKEN
+    assert messages(caplog)[-3:] == [
+        f'github-broker: read_token: {first.name} keeps its expired token (PermissionError)',
+        f'github-broker: read_token: {first.name} could not be withdrawn after a failed state write',
+        'github-broker: read_token: publication failed (PermissionError)']
+
+
 def test_retirement_writes_nothing_through_a_generation_that_is_no_real_one(env, tmp_path, caplog):
     first = Path(env.resolve())
     env.child.reply = lambda request: TRANSPORT
@@ -731,6 +792,16 @@ def test_a_transient_failure_needs_exit_one_and_exactly_the_broker_error(caplog,
     assert messages(caplog) == [f'github-broker: read_token: {logged}']
     assert read_token.parse(b'transport-failed', 1, request, 'claude', NOW) == DENIED
     assert read_token.parse(b'[]', 1, request, 'claude', NOW) == DENIED
+
+
+def test_a_repeated_key_is_no_valid_answer(caplog):
+    request = {'operationId': str(uuid.uuid4()), 'operation': 'token.read'}
+    twice = b'{"ok":false,"error":"provider-refused","error":"transport-failed"}'
+    assert read_token.parse(twice, 1, request, 'claude', NOW) == DENIED
+    assert read_token.parse(b'{"ok":false,"ok":false,"error":"transport-failed"}', 1, request, 'claude', NOW) == DENIED
+    good = json.dumps(answer(request))
+    assert read_token.parse(good[:-1].encode() + b',"token":"ghs_other"}', 0, request, 'claude', NOW) == DENIED
+    assert messages(caplog) == ['github-broker: read_token: token.read gave no valid answer'] * 3
 
 
 def test_a_token_answer_needs_exit_zero_and_one_json_object():
