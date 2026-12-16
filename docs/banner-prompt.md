@@ -1,6 +1,6 @@
-# GitHub App Broker — Market banner prompt
+# GitHub App Broker: Market banner prompt
 
-English image-generation prompt by `gpt-6.3-astra`. No image has been generated. Save the later 1200 × 600 PNG as `assets/banner.png`.
+English image-generation prompt. No image has been generated. Save the later 1200 × 600 PNG as `assets/banner.png`.
 
 ```text
 Create a premium 1200 × 600 pixel, 2:1 landscape banner for a developer tooling marketplace listing.
