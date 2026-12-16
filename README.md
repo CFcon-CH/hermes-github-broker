@@ -35,7 +35,7 @@ Every tool takes an `owner/name` repository slug. Targets must be allowlisted pu
 ## Set up a profile
 
 1. **Create and install the App.** Install it on selected public repositories only. Grant what the enabled operations need: the full tool set uses Contents, Issues, Pull requests and Actions read/write; Checks and Commit statuses read-only; and GitHub's default Metadata read. Do not grant Workflows. Check the [operation permission table](broker/README.md) before enabling a subset. Record the App ID, client ID, bot login and numeric bot user ID, installation ID and numeric repository IDs. Generate an RSA PEM.
-2. **Create the broker tree.** In the OS account home (not the Hermes profile), create `.hermes/github-broker/keys/` and `.hermes/github-broker/receipts/`; put the key in `keys/` under a flat filename such as `codex.pem`. On POSIX use `0700` for private directories and `0600` for the key and policy, with current-user ownership for the private tree, single-link files, and protected ancestors. On Windows use local, non-reparse paths and protected DACLs on the private tree granting only the account, SYSTEM and Administrators; the receipt directory must already exist. Protect the ancestor chain as well. The broker refuses unsafe permissions rather than repairing them.
+2. **Create the broker tree.** In the OS account home (not the Hermes profile), create `.hermes/github-broker/keys/` and `.hermes/github-broker/receipts/`; put the key in `keys/` under a flat filename such as `codex.pem`. On POSIX use `0700` for private directories and `0600` for the key and policy, with current-user ownership for the private tree, single-link files, and protected ancestors. On Windows use local, non-reparse paths. The OS account running the broker must be the owner of the private tree, `policy.json`, and the PEM. Use protected DACLs that grant access only to that account, SYSTEM and Administrators; the receipt directory must already exist. Protect the ancestor chain as well. The broker refuses unsafe permissions rather than repairing them.
 3. **Write `policy.json` in the broker tree.** Start with the smallest allowlist you need. This is a field template: replace `<…>` values with your own; ID fields must be positive JSON integers (without quotes). `example-org/example-repo` is a placeholder, not a repository to test against.
 
    ```json
@@ -64,7 +64,7 @@ Every tool takes an `owner/name` repository slug. Targets must be allowlisted pu
    hermes plugins config github-broker
    ```
 
-   The settings live under `plugins.entries.github-broker.settings` in the chosen profile:
+   For the `issue.comment`-only policy above, set `read_token` to `false` (YAML boolean `read_token: false`) before selecting `identity: codex`, and set `node_path` to your absolute Node executable path. This keeps your usual `gh` behavior: the example policy does not permit minting a read token. The settings live under `plugins.entries.github-broker.settings` in the chosen profile:
 
    | Setting | Meaning |
    | --- | --- |
@@ -73,14 +73,16 @@ Every tool takes an `owner/name` repository slug. Targets must be allowlisted pu
    | `broker_dir` | Optional trusted absolute directory holding the broker entrypoints. Leave empty to use the shipped broker. |
    | `timeout_seconds` | Broker execution deadline, 1–3600 seconds; defaults to 300. |
    | `checkout_roots` | Restrict branch-push checkouts to these absolute local roots; empty means no root restriction. Set this explicitly if the agent should only use selected checkouts. |
-   | `read_token` | On by default with a configured identity. Set `false` to leave `gh` unchanged. To use it, also list `token.read` in the version 2 policy and keep the Hermes profile home on a protected local path. |
+   | `read_token` | On by default with a configured identity. Set `false` to leave `gh` unchanged. See [Read access for gh](#read-access-for-gh) before enabling it. |
 
    `pr.merge` and `pr.ready` need both the corresponding operation and per-repository `merge.method` or `ready.workflowId`. Do not enable them by default. See the [policy and ACL reference](broker/README.md) for full details.
 5. **Check the identity before any write.** Call `github_identity` on your configured repository to confirm the name and noreply email without reading the key or calling GitHub. If the profile will push, use that identity for both Git author and committer (or explicitly allow the relevant configured bot with `allowedAuthorBotIds`). Test any write only against a repository and target you control, with explicit authorization.
 
 ## Read access for gh
 
-If you want App-backed `gh` reads, allow `token.read` in the identity's version 2 policy. Its token covers the public repositories in that identity's policy with Contents, Issues, Pull requests, Actions, Checks and Commit statuses read-only, plus Metadata. It is not a Hermes tool and no tool returns the token. Use `gh auth status` within the supported session without requesting token output; then check a read, such as `gh pr list`, on your own allowlisted repository. Setting `read_token: false` leaves the ordinary `gh` login unchanged. Don't remove a published generation while a child might still use it: a missing `GH_CONFIG_DIR` directory may let `gh` fall back to the operator's keyring.
+To enable App-backed `gh` reads for the example, first change the identity's version 2 policy to `"operations": ["issue.comment", "token.read"]`. Keep the Hermes profile home on a protected local path, then set `read_token: true` in the profile. The token covers the public repositories in that identity's policy with Contents, Issues, Pull requests, Actions, Checks and Commit statuses read-only, plus Metadata. `token.read` is not a Hermes tool and no tool returns the token.
+
+If policy denies minting, or the resolver cannot supply a usable token, it fails closed for supported session subprocesses: it points `GH_CONFIG_DIR` at a configuration that `gh` refuses to load, rather than falling back to your usual login. A transient transport failure can reuse a still-valid token from the same policy instead. Use `gh auth status` within the supported session without requesting token output; then check a read, such as `gh pr list`, on your own allowlisted repository. Setting `read_token: false` leaves the ordinary `gh` login unchanged. Don't remove a published generation while a child might still use it: a missing `GH_CONFIG_DIR` directory may let `gh` fall back to the operator's keyring.
 
 ## Troubleshooting
 
@@ -95,6 +97,6 @@ If you want App-backed `gh` reads, allow `token.read` in the identity's version 
 
 ## Development and license
 
-Run `npm ci`, `npm run typecheck`, `npm run test:node` and `python -m pytest` with the [CI prerequisites](.github/workflows/ci.yml). `npm test` applies the Node coverage gate on Linux. The suite uses synthetic credentials and fixture transports; it does not establish a live App binding.
+For local tests, install Git and GitHub CLI (`gh`) and make both available on `PATH`, in addition to the Node and Python prerequisites in [CI](.github/workflows/ci.yml). Run `npm ci`, `npm run typecheck`, `npm run test:node` and `python -m pytest`. `npm test` applies the Node coverage gate on Linux. The suite uses synthetic credentials and fixture transports; it does not establish a live App binding.
 
 Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE) for attribution.
