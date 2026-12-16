@@ -1,512 +1,100 @@
-# hermes-github-broker
+# GitHub App Broker for Hermes
 
-A GitHub App broker for [Hermes Agent](https://github.com/NousResearch/hermes-agent),
-plus a thin Hermes plugin (`github-broker`) that exposes its operations as tools.
+Give a Hermes profile a GitHub App identity instead of using the operator's GitHub login for brokered writes. The local broker checks policy, obtains short-lived installation credentials scoped to the requested public repository and operation, and reads the target back before it reports a verified result. Optional GitHub CLI integration gives supported Hermes session subprocesses read-only access under the same App identity.
 
-Each Hermes profile acts as its own GitHub App bot. The plugin runs a local Node
-broker that holds the App's private key, mints one short-lived, repository-scoped
-installation token per operation with only the permissions that operation needs,
-performs exactly one GitHub write, reads it back and returns a JSON receipt.
-There is no fallback to `gh`, personal access tokens, OAuth or `GH_TOKEN` /
-`GITHUB_TOKEN`; the plugin strips those variables from the broker's environment.
+**Before installing:** This is a manual-install plugin, not an approved Hermes Market listing. It reads a GitHub App private key from disk and, when GitHub CLI integration is enabled, writes an installation token into a profile-local `hosts.yml`. A Hermes profile is **not** a separate OS security boundary: processes running under the same OS account can access that account's keys and tokens. See [Privacy and data flow](#privacy-and-data-flow) and [catalog readiness](docs/catalog-readiness.md).
 
-For reading GitHub (`gh pr view`, `gh api` GETs, `gh run view`, PR and CI status)
-the agent's own `gh` uses a short-lived, read-only installation token of the
-profile's App for the repositories of its policy, minted by the broker's opt-in
-`token.read` instead of the operator's `gh` login, for `github.com` inside Hermes
-sessions started on the supported paths (see [Read access for gh](#read-access-for-gh)).
+## What it can do
 
-- Public github.com repositories only, listed per identity in a local policy.
-- No repository creation, no force push, no tag push, no `workflows` permission,
-  no auto-merge.
-- Every write is idempotent under its `operationId` with a durable write-ahead
-  receipt; an uncertain outcome is settled with `github_verify`, never by a
-  blind retry.
-
-The broker derives from the GitHub broker of
-[CFcon-CH/kherep](https://github.com/CFcon-CH/kherep) (`modules/github-broker`,
-Apache-2.0); see [NOTICE](NOTICE). Its full behaviour reference is
-[broker/README.md](broker/README.md), its design
-[broker/ARCHITECTURE.md](broker/ARCHITECTURE.md).
-
-## Layout
-
-| Path | Content |
+| Task | Hermes tools |
 | --- | --- |
-| `plugin.yaml`, `__init__.py` | Hermes plugin manifest and entry point (`register(ctx)`) |
-| `plugin/` | Python package: tool schemas and the broker runner |
-| `broker/` | TypeScript broker, run directly by Node type stripping, no runtime dependencies |
-| `tests/` | Python tests (unit, plus end to end against the real broker) |
+| Resolve the configured bot identity without contacting GitHub | `github_identity` |
+| Check a previously attempted write by operation ID | `github_verify` |
+| Create, comment on, or update an issue | `github_issue_create`, `github_issue_comment`, `github_issue_update` |
+| Push a branch or remove the head branch of a closed PR | `github_branch_push`, `github_branch_delete` |
+| Create, update, comment on, mark ready, or merge a pull request | `github_pr_create`, `github_pr_update`, `github_pr_comment`, `github_pr_ready`, `github_pr_merge` |
+| Rerun or cancel a GitHub Actions run | `github_run_rerun`, `github_run_cancel` |
 
-## Tools and operations
+Every tool takes an `owner/name` repository slug. Targets must be allowlisted public repositories on `github.com`. There is no private-repository or GitHub Enterprise support, force-pushing updates, tag pushing, workflow-file pushing, or auto-merge. Ready and merge are separately enabled for each repository. A pending or unknown result is not an invitation to repeat a write: the plugin generates a fresh `operationId` for each write call. Keep the original ID and call `github_verify` instead. See the [broker reference](broker/README.md) for operation fields, preconditions, errors and receipt semantics.
 
-Every tool takes `repository` (`owner/name`). Write tools get a fresh UUID v4
-`operationId` from the plugin; the receipt reports it.
+## Privacy and data flow
 
-| Tool | Broker operation | Fields beyond `repository` |
-| --- | --- | --- |
-| `github_identity` | `identity` | none; returns the bot `name` and noreply `email` (no key, no network) |
-| `github_verify` | `verify` | required `operationId` of an earlier write |
-| `github_issue_create` | `issue.create` | required `title`; optional `body`, `labels` |
-| `github_issue_comment` | `issue.comment` | required `issueNumber`, `body` |
-| `github_issue_update` | `issue.update` | required `issueNumber`; at least one of `title`, `body`, `state`, `stateReason` |
-| `github_branch_push` | `branch.push` | required `checkout` (absolute local path of the clone; no UNC or device path, no `..` component; inside `checkout_roots` when set), `branch`, `sha` |
-| `github_pr_create` | `pr.create` | required `head`, `base`, `title`; optional `body`, `draft`, `labels` |
-| `github_pr_update` | `pr.update` | required `prNumber`; at least one of `title`, `body`, `state`, `base` |
-| `github_pr_comment` | `pr.comment` | required `prNumber`, `body` |
-| `github_pr_ready` | `pr.ready` | required `prNumber`, `sha` (the PR head) |
-| `github_pr_merge` | `pr.merge` | required `prNumber`, `sha` (the PR head) |
-| `github_run_rerun` | `run.rerun` | required `runId`; optional `failedOnly` |
-| `github_run_cancel` | `run.cancel` | required `runId` |
-| `github_branch_delete` | `branch.delete` | required `branch`, `sha` (the branch head), `prNumber` (a closed PR of that branch) |
+- **Network.** The broker sends HTTPS requests to `api.github.com` (REST and, for Ready, GraphQL) for App and installation checks, token minting, repository/target data, operation payloads and readback. It sends App JWTs and installation tokens to GitHub, not the PEM itself. Branch pushes and deletions use Git over HTTPS to `github.com`; a push uploads the required Git objects, including commit metadata and file contents. Optional session `gh` uses GitHub endpoints for the commands you run. The broker has no telemetry or usage-reporting service. GitHub retains the content and attribution of successful operations under its own policies.
+- **Local reads and storage.** The broker reads `policy.json` and the selected RSA PEM from the OS account's `.hermes/github-broker/` tree, outside the plugin and independent of the Hermes profile location. The policy stores App, installation, repository and bot identifiers. The broker keeps write-ahead receipts and locks under `receipts/`: operation IDs, hashes, and target/verification metadata, not issue or PR bodies or tokens. Push reads the named checkout and its Git objects and uses temporary bare repositories in the private broker tree. A temporary one-use Git credential grant stores a nonce hash; the helper supplies the write token over a pipe. API operation tokens are not persisted by the broker.
+- **Optional `gh` credentials.** With `read_token` on, the plugin may mint at local session subprocess startup, not only for commands named `gh`. It writes a read-only App installation token to `github-broker-gh/g-<id>/hosts.yml` under the Hermes profile home and sets `GH_CONFIG_DIR` for the child. The profile tree also holds `config.yml`, lock and state metadata (generation, expiry, retry time and revision hashes). A token usually lasts about an hour; the next eligible spawn can refresh near expiry. On a later resolver call, expired generations are scrubbed after a grace period, but their directories remain to avoid fallback to a personal login. Disabling or changing policy does not revoke an already issued token or erase a copy. Authenticated reads may include non-anonymous data such as Actions logs and artifacts, even on a public repository. Treat the token as readable by the agent as well as by other processes running as that OS account.
+- **Execution.** The plugin starts a configured absolute Node executable without a shell or inherited GitHub tokens. The broker invokes system Git for branch operations; Git invokes the broker's credential helper, not the operator's helper or push hooks. On Windows, bounded system PowerShell calls check broker ACLs and provision/check `gh` generations; timeout cleanup can invoke `taskkill`. The plugin does not run a background service. A broker execution deadline defaults to five minutes; process-tree cleanup can add time. See [broker architecture](broker/ARCHITECTURE.md).
+- **Login boundaries.** Brokered writes do not fall back to a PAT, OAuth login, `gh` or `GH_TOKEN`/`GITHUB_TOKEN`. Read-token redirection is only for local Hermes subprocesses with session context and applies to `github.com`; it does not cover other hosts, detached processes or Hermes' Kanban PR acceptance gate. Those paths may use the login they normally find. For supported commands with read-token mode enabled, an unusable token normally makes `gh` refuse to load its configuration rather than use the operator's login. This is protection against accidental login reuse, not sandboxing.
 
-`token.read` has no tool and no tool returns its token: the plugin writes it only
-into the configuration of the agent's `gh` (see [Read access for gh](#read-access-for-gh)).
-The agent can still read that file, so treat the token as visible to the model.
+## Requirements
 
-A tool returns the broker's receipt, for example
-`{"ok":true,"operationId":"…","runtime":"claude","repository":"example/project","issueNumber":7,"targetId":90,"status":"verified","attribution":"bot-author","bot":"example-claude-app[bot]"}`,
-or a failure `{"ok":false,"error":"<code>"}` with fixed codes. The plugin passes on
-only the documented receipt fields (`ok`, `error`, `reason`, `cause`, `operationId`,
-`runtime`, `repository`, `operation`, `name`, `email`, `issueNumber`, `branch`, `sha`,
-`prNumber`, `targetId`, `runId`, `attempt`, `mergeSha`, `result`, `status`,
-`attribution`, `bot`), never the broker's stderr. It accepts a receipt only when the
-broker's stdout reached a clean end of file within the timeout, the broker then
-exited, and stdout is one JSON object of at most 64 KiB whose `ok` agrees with the
-exit code (0 exactly when `ok`), whose `operationId` and `runtime` are the request's
-and the profile's, whose `repository`, `operation` and targets (`branch`, `sha`,
-`prNumber`, `runId`, `issueNumber`) repeat the request's where it names them, and
-which, on success, is `verified` and names every field its operation's receipt
-has; numbers (`issueNumber`, `prNumber`, `runId`, `targetId`, `attempt`) must be
-positive safe integers and `reason`, `cause` and `result` one of the broker's fixed
-codes ([broker/receipt-codes.json](broker/receipt-codes.json)). A request number
-such as `7.0` is sent as `7`; a fraction, string or boolean is `invalid-request`. The plugin adds its own codes: `identity-not-configured` (the profile has no
-identity; the broker is not started), `invalid-request` (also a request over the
-broker's 64 KiB or a body over 32 KiB of UTF-8, refused before the broker starts),
-`invalid-settings`, `broker-unavailable`, `broker-timeout` (with the `operationId`,
-to verify later; the broker and every process it started are stopped, and a
-descendant that keeps stdout open past the timeout counts as a timeout),
-`broker-failed` (also oversized output or a read error) and `plugin-error`. When the
-process tree could not be confirmed stopped (taskkill failed, or the child or a
-process holding its stdout outlived a bounded wait) the error adds
-`"cause":"teardown-incomplete"`.
+- Hermes Agent `1.0.4` or newer (the compatibility floor is the tested release, not a guarantee for all future versions). Read-token mode needs Hermes' `ctx.register_session_env` on the local session backend.
+- Node.js `^22.18.0` or `>=23.6.0`; the shipped TypeScript runs directly with Node. No plugin Python packages or production npm install are required.
+- For branch operations, system Git at an accepted fixed path: `/usr/bin/git` or `/usr/local/bin/git` on POSIX, or Git for Windows at the standard system install location. For optional read access, install GitHub CLI separately.
+- A separately provisioned GitHub App and installation for each distinct bot identity, a protected local filesystem, and outbound HTTPS to GitHub. Use separate OS accounts for different trust levels.
 
-To commit as the bot, call `github_identity` and commit with
-`git -c user.name=<name> -c user.email=<email> commit`; `branch.push` refuses
-commits whose author or committer is not an allowed bot.
+## Set up a profile
 
-## Setup
+1. **Create and install the App.** Install it on selected public repositories only. Grant what the enabled operations need: the full tool set uses Contents, Issues, Pull requests and Actions read/write; Checks and Commit statuses read-only; and GitHub's default Metadata read. Do not grant Workflows. Check the [operation permission table](broker/README.md) before enabling a subset. Record the App ID, client ID, bot login and numeric bot user ID, installation ID and numeric repository IDs. Generate an RSA PEM.
+2. **Create the broker tree.** In the OS account home (not the Hermes profile), create `.hermes/github-broker/keys/` and `.hermes/github-broker/receipts/`; put the key in `keys/` under a flat filename such as `codex.pem`. On POSIX use `0700` for private directories and `0600` for the key and policy, with current-user ownership for the private tree, single-link files, and protected ancestors. On Windows use local, non-reparse paths and protected DACLs on the private tree granting only the account, SYSTEM and Administrators; the receipt directory must already exist. Protect the ancestor chain as well. The broker refuses unsafe permissions rather than repairing them.
+3. **Write `policy.json` in the broker tree.** Start with the smallest allowlist you need. This is a field template: replace `<…>` values with your own; ID fields must be positive JSON integers (without quotes). `example-org/example-repo` is a placeholder, not a repository to test against.
 
-Requirements on each host: Node.js `^22.18` or `>=23.6` (type stripping), Python
-for Hermes, and, for `branch.push`, system Git at a fixed path
-(`/usr/bin/git` or `/usr/local/bin/git`, root-owned; on Windows
-`C:\Program Files\Git\cmd\git.exe`).
+   ```json
+   {
+     "version": 2,
+     "enabled": true,
+     "runtimes": {
+       "codex": {
+         "appId": "<app-id>",
+         "clientId": "<app-client-id>",
+         "botId": "<bot-user-id>",
+         "botLogin": "<app-slug>[bot]",
+         "installationId": "<installation-id>",
+         "keyRef": "codex.pem",
+         "operations": ["issue.comment"],
+         "repositories": [{"slug": "example-org/example-repo", "id": "<repository-id>"}]
+       }
+     }
+   }
+   ```
 
-### 1. Create one GitHub App per identity
+4. **Install a reviewed revision and configure the intended profile.** Replace `<reviewed-commit-sha>` before running the install command. This is a repository install, not a catalog install.
 
-The broker knows three identity slots, `claude`, `codex` and `qwen`. Each slot
-used must be a distinct GitHub App (App ID, client ID, bot, installation and key
-all differ). Create the App with these repository permissions and nothing else:
+   ```sh
+   hermes plugins install CFcon-CH/hermes-github-broker --ref '<reviewed-commit-sha>' --enable
+   hermes plugins config github-broker
+   ```
 
-| Permission | Access |
-| --- | --- |
-| Contents | Read and write |
-| Issues | Read and write |
-| Pull requests | Read and write |
-| Actions | Read and write |
-| Checks | Read-only |
-| Commit statuses | Read-only |
-| Metadata | Read-only (always granted) |
-| Workflows | **No access** |
+   The settings live under `plugins.entries.github-broker.settings` in the chosen profile:
 
-Install the App on the selected public repositories only. Note the App ID,
-client ID, installation ID, the App slug and the bot user ID
-(`https://api.github.com/users/<app-slug>%5Bbot%5D` returns it as `id`).
-Generate a private key (RSA, PEM).
+   | Setting | Meaning |
+   | --- | --- |
+   | `identity` | `none` by default (tools refuse); select `claude`, `codex` or `qwen` to match a policy slot. Profiles sharing a slot act as the same bot. |
+   | `node_path` | Required absolute local Node executable path. No `PATH` lookup. |
+   | `broker_dir` | Optional trusted absolute directory holding the broker entrypoints. Leave empty to use the shipped broker. |
+   | `timeout_seconds` | Broker execution deadline, 1–3600 seconds; defaults to 300. |
+   | `checkout_roots` | Restrict branch-push checkouts to these absolute local roots; empty means no root restriction. Set this explicitly if the agent should only use selected checkouts. |
+   | `read_token` | On by default with a configured identity. Set `false` to leave `gh` unchanged. To use it, also list `token.read` in the version 2 policy and keep the Hermes profile home on a protected local path. |
 
-### 2. Private broker root and key
-
-The broker reads only `<OS account home>/.hermes/github-broker/`. The home comes
-from the OS account (`os.userInfo()`), not from `HOME`, `USERPROFILE` or the
-Hermes profile, so one host has one policy shared by all its profiles.
-
-POSIX:
-
-```sh
-mkdir -p ~/.hermes/github-broker/keys ~/.hermes/github-broker/receipts
-chmod 700 ~/.hermes ~/.hermes/github-broker ~/.hermes/github-broker/keys ~/.hermes/github-broker/receipts
-install -m 600 /path/to/downloaded-key.pem ~/.hermes/github-broker/keys/claude.pem
-```
-
-Every ancestor must be owned by you or root and not writable by group or others
-(a root-owned sticky directory is allowed). Key and policy files must be owned by
-you, mode `0600`, with one hard link.
-
-Windows (PowerShell, not elevated, so that you own the files): every directory and
-file of the private tree needs a protected DACL (no inheritance from above) that
-grants only your account, SYSTEM and Administrators, and `receipts` must exist
-beforehand:
-
-```powershell
-$root = "$env:USERPROFILE\.hermes\github-broker"
-New-Item -ItemType Directory -Force "$root\keys", "$root\receipts" | Out-Null
-Copy-Item C:\path\to\downloaded-key.pem "$root\keys\claude.pem"
-# Run the two loops again after writing policy.json (step 3).
-foreach ($dir in $root, "$root\keys", "$root\receipts") {
-  icacls $dir /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
-}
-foreach ($file in (Get-ChildItem -File -Recurse $root).FullName) {
-  icacls $file /inheritance:r /grant:r "${env:USERNAME}:F" "SYSTEM:F" "Administrators:F"
-}
-```
-
-Ancestors such as `C:\Users\<you>` may grant other accounts read and traverse
-rights only; profiles with broader grants are refused. The broker never repairs
-permissions.
-
-### 3. Policy
-
-Write `~/.hermes/github-broker/policy.json` (mode `0600`). The values below are
-placeholders:
-
-```json
-{
-  "version": 2,
-  "enabled": true,
-  "runtimes": {
-    "claude": {
-      "appId": 1000001,
-      "clientId": "Iv23liEXAMPLE0000001",
-      "botId": 2000001,
-      "botLogin": "example-claude-app[bot]",
-      "installationId": 3000001,
-      "keyRef": "claude.pem",
-      "operations": ["issue.create", "issue.comment", "issue.update", "branch.push", "pr.create",
-                     "pr.update", "pr.comment", "pr.ready", "pr.merge", "run.rerun", "run.cancel", "branch.delete",
-                     "token.read"],
-      "allowedAuthorBotIds": [2000001],
-      "repositories": [
-        {
-          "slug": "example-org/example-repo",
-          "id": 4000001,
-          "moduleLabels": ["area:docs", "area:broker"],
-          "merge": {"method": "squash"},
-          "ready": {"workflowId": 5000001}
-        }
-      ]
-    }
-  }
-}
-```
-
-- `version` 1 admits the issue operations only; version 2 admits all of them.
-- `operations` lists what this identity may do; `identity` and `verify` need no listing.
-- Add `token.read` (version 2) to `operations` so the agent's `gh` can read the
-  identity's repositories with the App's read-only token. Without it every `gh` call of
-  the agent gets the refused path and fails while `read_token` is on (the default with
-  an identity).
-- `allowedAuthorBotIds` (optional, version 2): bot IDs of configured identities
-  whose commits this identity may push and whose closed PR branches it may
-  delete; default its own bot.
-- `moduleLabels` (optional): `issue.create` and `pr.create` must carry one of these labels.
-- `merge` (optional): opt-in for `pr.merge` with that merge method.
-- `ready` (optional): opt-in for `pr.ready`, naming the trusted `pull_request` workflow ID.
-- `id` is the numeric repository ID (`https://api.github.com/repos/<owner>/<name>` returns it).
-
-### 4. Install the plugin and choose the identity per profile
-
-```sh
-hermes plugins install CFcon-CH/hermes-github-broker --ref <full commit SHA> --enable
-```
-
-The plugin ships the broker in its `broker/` folder. Then, in each profile that
-should act on GitHub, set its identity (`none`, the default, refuses every call):
-
-```sh
-hermes plugins config github-broker
-```
-
-or in that profile's `config.yaml`:
-
-```yaml
-plugins:
-  entries:
-    github-broker:
-      settings:
-        identity: claude        # claude, codex, qwen or none
-        node_path: /usr/local/bin/node  # required: absolute Node path (Windows: C:\Program Files\nodejs\node.exe)
-        broker_dir: ""          # optional: absolute path; empty uses the shipped broker/
-        timeout_seconds: 300    # optional: broker execution deadline, 1 to 3600
-        checkout_roots: []      # optional: absolute directories that must hold every push checkout
-        read_token: true        # optional: default true when identity is not none; false leaves gh alone
-```
-
-`node_path` is required: pin the Node.js the broker runs with (`command -v node`,
-on Windows `where.exe node`, once, while setting up). The plugin never looks Node up
-on `PATH`; a missing or relative value fails with `invalid-settings` and starts
-nothing. Set `checkout_roots` to the directories where the agent's clones live to
-keep `github_branch_push` from reading any other directory: the checkout string
-must have no `..` component (refused with or without roots) and lie inside a root
-before any filesystem call, and its resolved path (links
-and junctions followed) inside a resolved root afterwards, compared
-case-insensitively on Windows.
-
-`timeout_seconds` is the broker's execution deadline, not a bound on the whole call:
-when it passes, stopping the process tree may add a bounded cleanup time (at most
-about 40 seconds: `taskkill` up to 30 on Windows, then 5 each for the child and its
-output pipe) before the call returns `broker-timeout`.
-
-Two profiles with the same identity act as the same bot.
-
-### 5. Check
-
-Call `github_identity` with a configured repository. It reads only the policy and
-returns the bot's name and email; then try a harmless write such as
-`github_issue_comment` on a test issue. With `token.read` listed, let the agent run
-`gh auth status` (it names `<profile home>/github-broker-gh/g-<id>/hosts.yml`) and
-`gh pr list --repo <owner>/<name>` in its terminal.
+   `pr.merge` and `pr.ready` need both the corresponding operation and per-repository `merge.method` or `ready.workflowId`. Do not enable them by default. See the [policy and ACL reference](broker/README.md) for full details.
+5. **Check the identity before any write.** Call `github_identity` on your configured repository to confirm the name and noreply email without reading the key or calling GitHub. If the profile will push, use that identity for both Git author and committer (or explicitly allow the relevant configured bot with `allowedAuthorBotIds`). Test any write only against a repository and target you control, with explicit authorization.
 
 ## Read access for gh
 
-Deployment requirement: the Hermes profile home must be a local directory of your
-account whose ancestors no other account can replace or redirect (no network or
-redirected profile folder, no directory above it writable by another account). The
-plugin checks `github-broker-gh` and its generations, not the directories above
-them; "owner-only" below holds only on such a profile.
+If you want App-backed `gh` reads, allow `token.read` in the identity's version 2 policy. Its token covers the public repositories in that identity's policy with Contents, Issues, Pull requests, Actions, Checks and Commit statuses read-only, plus Metadata. It is not a Hermes tool and no tool returns the token. Use `gh auth status` within the supported session without requesting token output; then check a read, such as `gh pr list`, on your own allowlisted repository. Setting `read_token: false` leaves the ordinary `gh` login unchanged. Don't remove a published generation while a child might still use it: a missing `GH_CONFIG_DIR` directory may let `gh` fall back to the operator's keyring.
 
-The broker operation `token.read` (all three entrypoints) mints one installation
-token with exactly `contents`, `issues`, `pull_requests`, `actions`, `checks` and
-`statuses` read (plus GitHub's implicit `metadata: read`) for exactly the
-repositories of the identity's policy, not the whole installation, and refuses a
-token that names other permissions or other repositories. It needs `token.read` in
-the identity's `operations`, writes nothing (no receipt, no lock), and answers
-`{"ok":true,"operationId":…,"operation":"token.read","runtime":…,"token":…,"expiresAt":…,"repositories":[…],"policyRevision":…}`,
-where `policyRevision` is the SHA-256 of the `policy.json` bytes the mint was checked
-against. GitHub refusing the mint (HTTP 401, 403, 404, a redirect, which is never
-followed, or any other unexpected answer) is `provider-refused`; only a failure that
-may pass (network, timeout, HTTP 429 or 5xx) is `transport-failed`.
-The token lives about an hour and is the broker's only output that contains a secret.
+## Troubleshooting
 
-The plugin hands it to the agent's `gh` through Hermes' `ctx.register_session_env`:
-every subprocess a session starts (terminal foreground and background,
-`execute_code`'s `terminal()`) gets
+| What you see | What to check |
+| --- | --- |
+| Tools missing | Check that the plugin is enabled in the active profile and Hermes meets the version floor. Restart the relevant session after setup. |
+| `identity-not-configured`, `invalid-settings`, `broker-unavailable` | Select the policy's slot and check `node_path` and any `broker_dir` override. Ensure Node meets the version requirement. |
+| `policy-disabled`, `policy-invalid`, `auth-refused` | Check the enabled policy, exact public slug and repository ID, installed App/operation permissions, and filesystem ownership/ACLs. Don't share the PEM or raw policy in a support report. |
+| `target-refused` for push, delete, Ready or merge | Check the exact commit SHA and target, the relevant per-repository opt-in, and operation preconditions in the broker reference. GitHub rules still govern remote writes. |
+| `outcome-unknown`, `broker-timeout`, `verification-failed` | Keep the operation ID and check it with `github_verify`. Do not repeat an unresolved write or delete the receipt or lock to make it retry. |
+| `gh` cannot load configuration | If App reads are intended, check that `token.read` is allowed, the profile path is protected, and the process was started in a supported session. Do not copy the token out of `hosts.yml` or point a long-lived process at one generation. If you intentionally want normal `gh` behavior, disable `read_token`. |
 
-- `GH_CONFIG_DIR=<profile home>/github-broker-gh/g-<id>`, a generation directory
-  (owner-only on a profile that meets the deployment requirement above: directories
-  exactly `0700` and files exactly `0600` on POSIX; on Windows owned by your account
-  with your account as its only grantee, every file owned by your account and
-  holding only that rule, inherited, as checked when the generation was created),
-  whose `hosts.yml` holds the token for
-  `github.com` and whose `config.yml` pins gh's config version, so gh runs no
-  migration;
-- `GH_HOST`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` unset, which Hermes
-  otherwise passes through and which would point gh at another login.
+## Development and license
 
-The plugin mints the token again five minutes before it expires (at the next
-subprocess start) and waits a minute after a mint attempt before the next. It never
-logs the token or returns it to a tool; each failure is logged as one warning with a
-fixed reason (the failing step, an exception's type, a broker error code or the ACL
-script's step), never a message, path content or secret.
+Run `npm ci`, `npm run typecheck`, `npm run test:node` and `python -m pytest` with the [CI prerequisites](.github/workflows/ci.yml). `npm test` applies the Node coverage gate on Linux. The suite uses synthetic credentials and fixture transports; it does not establish a live App binding.
 
-Why a file and not `GH_TOKEN`: Hermes removes `GH_TOKEN` and `GITHUB_TOKEN` from
-every value a plugin's session resolver returns (Tier 1 credentials,
-`terminal_backends/local.py` `_inject_session_context_env` with
-`terminal_backends/local_env_policy.py` `_ALWAYS_STRIP_KEYS`), and
-`terminal.env_passthrough` cannot bring a Tier 1 name back. `GH_CONFIG_DIR` passes.
-No Hermes configuration is needed beyond a Hermes that has `ctx.register_session_env`.
-
-Supported start paths: the refused path and the generations protect only `gh`
-reading `github.com` inside a Hermes session. Other hosts are not covered: `GH_HOST`
-is unset, but a `--hostname` or a repository on another host finds no token in
-`hosts.yml`, and gh falls back to its keyring for that host. And the guarantees
-below hold only for a Hermes with
-`ctx.register_session_env` and only for the subprocesses it resolves session values
-for, that is those that carry the session's `HERMES_SESSION_ID` (terminal foreground
-and background, `execute_code`'s `terminal()`). Hermes calls no resolver for a child
-without a session, and a resolver that raises contributes nothing, so this plugin's
-resolver never raises. Other ways `gh` runs, such as Hermes' own `gh` calls, the
-kanban gate below, hooks, MCP servers or a shell the agent starts without
-`GH_CONFIG_DIR`, keep whatever login they find. On a Hermes without
-`ctx.register_session_env` the plugin registers its tools only and, while
-`read_token` is on, logs a warning naming this unsupported mode. The setting is a
-guard against using the operator's login by accident, not a sandbox: a process of
-the same OS account can unset `GH_CONFIG_DIR` or read the keyring itself.
-
-Fail closed: a `gh` whose configuration names no token for `github.com`, or that
-gets no `GH_CONFIG_DIR` at all, or whose `GH_CONFIG_DIR` does not exist, falls back
-to the operator's login in the OS keyring (where `gh auth login` stores it; cli/cli
-`internal/config/config.go`, `ActiveToken`). So while `read_token` is on the
-resolver always sets `GH_CONFIG_DIR`, and to one of two places only:
-
-- a generation `github-broker-gh/g-<id>` that, in this very call, read back as a
-  real directory (no link, junction or other reparse point; POSIX: owned by your
-  account and set to `0700`; Windows: its ACL as checked when it was created and
-  when this process first handed it out) holding exactly `config.yml` and a
-  `hosts.yml` with a token, while `policy.json` still hashed to the revision it was
-  minted for and its token was still valid right before the resolver returned
-  (a token can still expire before `gh` first uses it);
-- otherwise a path that gh cannot load: `/dev/null/github-broker-gh` (`/dev/null` is
-  no directory), on Windows `C:\Windows\github-broker-gh|refused` (`|` is in no
-  Windows name). gh then stops with "failed to read configuration" before any
-  request. This covers every failure, an exception in any step included (reading
-  the settings, finding the profile home, the lock, the mint, a write, the ACL
-  script, the read-back), and every state without a valid token: no `token.read`
-  in the policy, a refused or failed mint, an expired token, identity `none` with
-  `read_token: true`. The resolver sets nothing only while `read_token` is off:
-  `false`, or unset (the default) with identity `none`.
-
-Generations are immutable. Each mint writes a new `g-<id>` under the profile's lock
-(`github-broker-gh/.lock`, across threads and processes) and no later call changes
-it while its token is valid, so a child keeps reading exactly what it was given and
-every later subprocess gets the newest generation without any write.
-`github-broker-gh/state.json` holds no secret: the current generation, each
-generation's expiry, the next mint attempt and a revision of the plugin settings and
-the broker's `policy.json` (`~/.hermes/github-broker/policy.json` of the OS
-account, the home as the broker resolves it: the password entry of the effective
-user, on Windows the profile directory of the process token). The plugin hashes
-`policy.json` only as a regular, unlinked file (no reparse point) that on POSIX is
-owned by this account without group or other permissions, as the broker reads it;
-otherwise it has no revision. The token is stored once, in its generation's `hosts.yml`. Two processes
-never mint at once; on Windows a call waits about ten seconds for the lock and then
-gets the refused path.
-
-A new generation is minted only when the current one is within five minutes of its
-expiry, or when the settings or `policy.json` changed. Any change of `policy.json`
-(a repository or `token.read` removed) makes the next call mint again. The plugin
-publishes a token only when the `policyRevision` the broker returns equals the hash
-it measured before the mint and the hash it measures again after it, so a policy
-changed during the mint publishes nothing; before handing out a cached generation it
-hashes `policy.json` again and refuses on a change. Before each mint the plugin writes
-`state.json` without a current generation, and mints only once that write succeeded;
-only the final write of a successful refresh makes a generation current again. So a
-refusal stands for every process even when the final write fails. A generation that
-was never published is removed, where possible, when that final write fails; a crash
-between its creation and that write can leave an untracked generation, which is never
-handed out. After the final write the plugin hashes `policy.json` once more, with the
-expiry check, right before it returns the generation, and refuses on a change. When a
-state write that clears the current generation fails, the plugin puts the placeholder
-into that generation's `hosts.yml` at once (and logs it if that fails too), and a
-generation that holds the placeholder is always refused, so the old state can never
-hand it out again, not even when the old policy returns. Only `transport-failed` (a
-failure that may pass) gives the previous generation back: exit status 1 and exactly
-the bare broker error `{"ok": false, "error": "transport-failed"}`, no other or
-repeated key; and only while that generation is still valid and `policy.json`
-unchanged. Any other answer drops the cached token and hands out the refused path at
-once instead of a still valid generation: every other broker error
-(`provider-refused` included), a malformed or missing answer (a broker timeout
-included), settings that start no broker, and any unexpected failure.
-
-None of this revokes anything. A child already started keeps its `GH_CONFIG_DIR`,
-and its generation keeps its token until the token expires (about an hour); a
-token issued, or copied out of `hosts.yml`, stays valid at GitHub until then unless
-you revoke it there (`DELETE /installation/token` with that token, or suspend or
-uninstall the App). Five minutes after a generation's token expired, the plugin
-replaces that token with the fixed placeholder `hermes-github-broker-no-token` (gh
-then fails with HTTP 401), never through a generation or `hosts.yml` that is a link or
-reparse point; a generation stays listed in `state.json`, and is tried again at the
-next call, until that write succeeded. It keeps the two small files and the directory: a child
-whose `GH_CONFIG_DIR` vanished would fall back to the keyring, so the plugin never
-removes a published generation. Remove old `g-<id>` directories yourself only when no
-process started from a session can still use them.
-
-On Windows the plugin runs a fixed PowerShell script (by absolute path under
-`C:\Windows`, with a constructed environment) for `github-broker-gh` once per
-process, and for each new generation three times: before any file is written, once
-the empty temporary file of `hosts.yml` exists and before the token is written into
-it, and again, files included, before it is first handed out. The script refuses a reparse point,
-makes your account the owner and the only grantee of the directory, inheritance cut,
-makes your account the owner of every file in it (an elevated account creates files
-owned by Administrators), and checks that every file reads back owned by your account
-and holding only that rule, inherited. It reads and writes only the owner and access sections
-(`GetAccessControl`, `SetAccessControl`), so a standard account without
-`SeSecurityPrivilege` can run it. A directory that cannot be set so, or holds a file
-with another owner or rule, is refused (refused path); the log names the failing step
-(or the exception type and HRESULT) the script reports. PowerShell takes seconds, so
-a generation already checked is not checked again at every hand-out: changing its
-ACL later needs write access to your own profile, which is trusted operator space
-like its ancestors (deployment requirement above).
-
-Known limit: the plugin checks `github-broker-gh` and its generations, not the
-directories above them. The profile home is trusted operator space: a process
-that can replace a directory on that path can redirect `gh` anyway.
-
-`git` is not affected: public repositories need no credential to fetch, and writes go
-through the broker. A `gh` set up as git's credential helper (`gh auth setup-git`)
-answers with the read-only token.
-
-### Kanban PR acceptance
-
-Hermes' kanban completion gate (`hermes_cli/kanban_pr_acceptance.py`) runs `gh api`
-outside the agent's session, as the card's assignee profile, with `GH_TOKEN`,
-`GITHUB_TOKEN` and `GH_CONFIG_DIR` taken from that profile's own `.env` and secret
-sources. The plugin does not cover it: the gate gets no session environment, so it
-uses whatever login it finds, the operator's keyring included. This plugin offers no
-supported way to point the gate at the App token. A `GH_CONFIG_DIR` set in the
-profile's `.env` is no identity boundary: it is read without any of the checks
-above, names a generation that changes every hour, and a directory that is missing
-or names no token lets `gh` fall back to the keyring login. Run the gate with a
-credential you choose for it, or not at all.
-
-## Security notes
-
-- The binding of identity to entrypoint (`github-claude.mts`, `github-codex.mts`,
-  `github-qwen.mts`) selects a configured identity; it does not authenticate the
-  caller. Any process running as the same OS account can run the broker, read
-  the key and the receipt directory, and so act as any configured bot. Separate
-  trust levels need separate OS accounts.
-- `branch.push` hands its token to git only through a one-time grant tied to a
-  nonce in git's environment. That stops a process that can only start the
-  credential helper; it does not stop a same-account process that can write the
-  receipt directory or read the git child's environment (see
-  [broker/README.md](broker/README.md), "Residuals of `branch.push`").
-- Repository content, policy and receipts are trusted local state; requests from
-  the agent never widen the policy. Private repositories are refused.
-- `token.read` is the only broker output with a secret: a read-only installation
-  token of about an hour for the identity's policy repositories. It cannot write, but
-  treat it and every authenticated read as sensitive even for public repositories:
-  it reads what anonymous access cannot, such as Actions logs and artifacts, under
-  the App's higher rate limit and in its name. On a profile that meets the deployment
-  requirement of [Read access for gh](#read-access-for-gh) the file is owner-only
-  (POSIX: `0600` in a `0700` directory; Windows: the single rule of your account,
-  checked when its generation was created), so another OS account cannot read it; any process of the same account can, like the App key, and
-  so can the agent: nothing stops a readable file from reaching the model (`cat`
-  in a terminal is enough). Keep secrets out of logs and artifacts of the policy
-  repositories, and revoke a token you believe was copied (see
-  [Read access for gh](#read-access-for-gh)).
-- The plugin passes no command-line arguments to the broker (the broker refuses
-  any) and uses no shell. It starts Node by absolute path with a constructed
-  environment, never the inherited one: nothing on POSIX, and `SystemRoot` and
-  `WINDIR` (`C:\Windows`) on Windows, which Windows programs need. So no
-  `NODE_OPTIONS`, loader, proxy, CA or TLS setting and no GitHub token reaches the
-  process that reads the key. The broker needs no variable: it takes its home from the
-  OS account, git from fixed paths, and builds every git child's environment itself.
-- The broker runs in its own process group (Windows: process group, stopped with
-  `taskkill /T /F`, whose exit status is checked; on failure the plugin kills the
-  direct child and reports `teardown-incomplete`); on a timeout or an oversized
-  answer the plugin stops it and every process it started. On Windows `taskkill /T`
-  cannot reach a descendant whose parent already exited; such a process is reported,
-  never waited for without bound, and its output is never parsed.
-
-## Development
-
-```sh
-npm ci
-npm run typecheck   # tsc --noEmit
-npm test            # node --test with c8, 100 % lines, branches, functions and statements
-python -m pip install pytest pytest-cov
-python -m pytest    # 100 % line and branch coverage of __init__.py and plugin/
-```
-
-The plugin tests also run the real GitHub CLI (`gh` on `PATH`, as on GitHub's runners)
-to show that it reads the published token and that the refused path stops it, also
-run as the same OS account with its home variables on an empty directory. Two
-real OS processes show that one profile mints once under the lock.
-
-The Python end-to-end tests run the real broker with a synthetic OS account home.
-The plugin forwards no `NODE_OPTIONS`, so each test sets `broker_dir` to its own
-directory of test-only bootstrap entrypoints that replace `os.userInfo()` and then
-start the real entrypoint; they need Node on `PATH` and are skipped without it.
-
-## License
-
-Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE) for attribution.
