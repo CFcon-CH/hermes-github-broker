@@ -1,0 +1,40 @@
+# Local draft only; do not submit as-is. See catalog-readiness.md.
+# Replace both <release-commit-sha> markers with the same full 40-hex commit.
+name: github-broker
+repo: https://github.com/CFcon-CH/hermes-github-broker
+sha: "<release-commit-sha>"
+subdir: ""
+title: GitHub App Broker
+description: Use a configured GitHub App bot for policy-scoped writes to public GitHub repositories, with readback receipts and optional read-only GitHub CLI access in supported Hermes sessions.
+maintainer: CFcon-CH
+tier: community
+category: tools
+requires_hermes: ">=1.0.4"
+docs_url: https://github.com/CFcon-CH/hermes-github-broker#readme
+version: "0.1.0"
+image: "https://raw.githubusercontent.com/CFcon-CH/hermes-github-broker/<release-commit-sha>/assets/banner.png"
+screenshots: []
+readme: true
+platforms: [linux, windows]
+known_issues:
+  - "Public github.com repositories only. The broker is not a security boundary between processes running as the same OS user."
+  - "The optional App login for gh applies only to supported local Hermes session subprocesses on github.com, not to Hermes' Kanban PR acceptance gate or other GitHub hosts."
+capabilities:
+  provides_tools:
+    - github_identity
+    - github_verify
+    - github_issue_create
+    - github_issue_comment
+    - github_issue_update
+    - github_branch_push
+    - github_pr_create
+    - github_pr_update
+    - github_pr_comment
+    - github_pr_ready
+    - github_pr_merge
+    - github_run_rerun
+    - github_run_cancel
+    - github_branch_delete
+  provides_hooks: []
+  provides_middleware: []
+  requires_env: []
