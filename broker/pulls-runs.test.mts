@@ -17,6 +17,40 @@ function setup(t:T, runtime:'claude'|'codex'='claude', edit?:(p:Record<string,an
   return {root,api,run,call,deps:{root,fetch:api.fetch}};
 }
 const tokenScope = (api:ReturnType<typeof fakeGithub>) => api.calls.filter(c=>c.url.endsWith('/access_tokens')).map(c=>c.body.permissions);
+test('PR validation returns a fixed receipt cause and does not replay the mutation', async t => {
+  const s = setup(t), operationId = randomUUID();
+  const request = JSON.stringify({operationId,repository,operation:'pr.create',head:'feat/x',base:'main',title:'Synthetic'});
+  let attempts = 0;
+  const fetch: typeof globalThis.fetch = (url, init) => {
+    if (init?.method !== 'POST' || !String(url).endsWith('/pulls')) return s.api.fetch(url, init);
+    attempts++;
+    return Promise.resolve(Response.json({message:'private canary',errors:[{code:'invalid'}]}, {status:422}));
+  };
+  const deps = {root:s.root, fetch};
+  const result = await s.run(request, deps);
+  assert.deepEqual(result, {ok:false,error:'outcome-unknown',cause:'http-422-invalid',operationId,runtime:'claude',repository,operation:'pr.create'});
+  assert.equal((await s.run(request, deps)).error, 'outcome-unknown');
+  assert.equal((await s.run(JSON.stringify({operationId,repository,operation:'verify'}), deps)).error, 'outcome-unknown');
+  assert.equal(attempts, 1);
+});
+for (const labels of [undefined, ['test']]) test(`private PR creation reads refs (${labels ? 'with' : 'without'} labels)`, async t => {
+  const s = setup(t, 'claude', p => { p.runtimes.claude.repositories[0].private = true; });
+  s.api.control.privateRepo = true;
+  const operationId = randomUUID();
+  const fetch: typeof globalThis.fetch = (url, init) => {
+    if (init?.method === 'POST' && String(url).endsWith('/pulls') && tokenScope(s.api).at(-1)?.contents !== 'read') {
+      return Promise.resolve(Response.json({errors:[{code:'custom',message:'not all refs are readable'}]}, {status:422}));
+    }
+    return s.api.fetch(url, init);
+  };
+  const deps = {root:s.root, fetch};
+  const result = await s.run(JSON.stringify({operationId,repository,operation:'pr.create',head:'feat/x',base:'main',title:'Synthetic',labels}), deps);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const labelScope = labels ? {issues:'write'} : {};
+  assert.deepEqual(tokenScope(s.api), [{pull_requests:'write', contents:'read', ...labelScope}]);
+  assert.equal((await s.run(JSON.stringify({operationId,repository,operation:'verify'}), deps)).ok, true);
+  assert.deepEqual(tokenScope(s.api).at(-1), {pull_requests:'write', ...labelScope});
+});
 test('permission map requests exactly one scope set per operation',()=>{
   assert.deepEqual(permissionsFor('issue.comment',false),{issues:'write'});
   assert.deepEqual(permissionsFor('branch.push',false),{contents:'write'});

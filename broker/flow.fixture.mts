@@ -88,7 +88,7 @@ export const MERGED = 'b'.repeat(40);
 export function fakeGithub(selected:'claude'|'codex', refs:(branch:string)=>string|undefined=()=>undefined) {
   const bot=BOTS[selected==='claude'?0:1], appId=selected==='claude'?11:12, installationId=selected==='claude'?44:45;
   const calls:Call[]=[], all={actions:'write',checks:'read',contents:'write',issues:'write',metadata:'read',pull_requests:'write',workflows:'write'};
-  const control={extraScope:false,wrongAuthor:false,dropLabels:false,runStatus:'completed',attemptAfter:2,conclusion:'cancelled',actorId:bot.id,
+  const control={privateRepo:false,extraScope:false,wrongAuthor:false,dropLabels:false,runStatus:'completed',attemptAfter:2,conclusion:'cancelled',actorId:bot.id,
     mergeAnswer:'ok' as 'ok'|'lost'|'noop'|number,mergedBy:undefined as unknown,omitMergeCommitSha:false,mergeSha:MERGED,
     rules:[] as unknown[],protectedBranch:false as unknown,pullRefs:new Map<number,string|null>()};
   const user={id:bot.id,login:bot.login,type:'Bot'};
@@ -108,7 +108,7 @@ export function fakeGithub(selected:'claude'|'codex', refs:(branch:string)=>stri
     assert.equal(auth,TOKEN);
     if (endpoint.startsWith('/users/')) return json(user);
     const repo='/repos/example/project';
-    if (endpoint===repo) return json({id:55,full_name:'example/project',private:false,default_branch:'main'});
+    if (endpoint===repo) return json({id:55,full_name:'example/project',private:control.privateRepo,default_branch:'main'});
     const ref=/^\/repos\/example\/project\/git\/ref\/heads\/(.+)$/.exec(endpoint);
     if (ref) { const sha=refs(ref[1]); return sha?json({ref:`refs/heads/${ref[1]}`,object:{type:'commit',sha}}):json({message:'Not Found'},404); }
     if (endpoint===`${repo}/pulls` && method==='GET') {

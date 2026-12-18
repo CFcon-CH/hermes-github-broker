@@ -47,7 +47,7 @@ and a token that carries anything else besides `metadata: read` is refused:
 | --- | --- |
 | `issue.*` | `issues: write` |
 | `branch.push`, `pr.merge`, `branch.delete` | `contents: write` |
-| `pr.create` | `pull_requests: write`, plus `issues: write` when labels are given |
+| `pr.create` | `pull_requests: write`, plus `contents: read` when the repository is opted in as private and `issues: write` when labels are given |
 | `pr.update`, `pr.comment` | `pull_requests: write` |
 | `pr.ready` | `pull_requests: write`, `contents: write`, `actions: read`, `checks: read`, `statuses: read` |
 | `run.rerun`, `run.cancel` | `actions: write` |
@@ -379,7 +379,9 @@ known value wins:
 | `cause` | Meaning |
 | --- | --- |
 | `receipt-write` | the provider call returned, but writing the receipt failed (a later `verify` may still find the result) |
-| `http-401`, `http-403`, `http-404`, `http-409`, `http-422`, `http-429` | GitHub answered with that HTTP status, to the mutation or to the Ready recheck just before it |
+| `http-401`, `http-403`, `http-404`, `http-409`, `http-422`, `http-429` | GitHub answered with that HTTP status, to the mutation or to the Ready recheck just before it. A `pr.create` HTTP 422 falls back to `http-422` if its response cannot be classified. |
+| `http-422-missing`, `http-422-missing-field`, `http-422-invalid`, `http-422-already-exists`, `http-422-unprocessable`, `http-422-custom` | a `pr.create` HTTP 422, classified by the first recognized GitHub `errors[].code` |
+| `http-422-refs-unreadable` | a `pr.create` HTTP 422 whose first recognized error has code `custom` and the exact message `not all refs are readable` |
 | `http-4xx`, `http-5xx` | any other client or server error status |
 | `network`, `timeout`, `redirect`, `oversized`, `bad-json` | no usable answer: the request failed, took over 15 seconds, was redirected, exceeded 1 MiB, or was not the expected JSON |
 | `graphql-forbidden`, `graphql-not-found`, `graphql-unprocessable`, `graphql-other` | the Ready mutation, or the Ready recheck just before it, answered with GraphQL `errors`, named by the first error's `type` (FORBIDDEN, NOT_FOUND, UNPROCESSABLE, anything else) |

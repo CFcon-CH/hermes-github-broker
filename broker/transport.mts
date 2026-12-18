@@ -1,5 +1,6 @@
 import { BrokerError, fail, nodeId, object, OBJECT_ID, UUID } from './contract.mts';
 import type { Detail, TransportDetail } from './contract.mts';
+import { prCreateValidation } from './pr-create-validation.mts';
 /** The one answer of a GET that was asked to treat 404 as absent. Compare by identity. */
 export const ABSENT: Record<string, unknown> = Object.freeze({});
 /** `list` reads a top-level JSON array as `{items}` (GET only, and only there with a query); any other answer must be an object. */
@@ -10,6 +11,7 @@ const PATH = /^\/(?:[A-Za-z0-9_./-]|%5B|%5D)+$/, QUERY = /^\/(?:[A-Za-z0-9_./-]|
 // No DELETE: branch.delete deletes through the broker's leased git push, never through the REST API.
 const METHODS = ['GET','POST','PATCH','PUT'] as const;
 const REPO_PATH = '/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+';
+const CREATE_PULL_PATH = new RegExp(`^${REPO_PATH}/pulls$`);
 export const READY_RUN_PAGE = 25, READY_RUN_PAGES = 3, READY_TIMELINE_PAGE = 25;
 const UTC_SECOND = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 export function utcSecond(value:unknown):value is string {
@@ -79,7 +81,12 @@ export function transport(fetcher: typeof fetch = fetch, limit = 10): Http {
     try {
       const response = await fetcher(`https://api.github.com${endpoint}`, {method, redirect:'error', signal:controller.signal, headers:{Accept:'application/vnd.github+json',Authorization:`Bearer ${token}`,'X-GitHub-Api-Version':'2026-03-10','User-Agent':'hermes-github-broker','Content-Type':'application/json'}, ...(body ? {body:JSON.stringify(body)} : {})});
       if (absent && method === 'GET' && response.status === 404 && !response.redirected) { await response.body?.cancel(); return ABSENT; }
-      if (!response.ok) broken(statusClass(response.status));
+      if (!response.ok) {
+        if (response.status === 422 && method === 'POST' && CREATE_PULL_PATH.test(endpoint) && !response.redirected) {
+          broken(await prCreateValidation(response.body));
+        }
+        broken(statusClass(response.status));
+      }
       if (response.redirected) broken('redirect');
       if (Number(response.headers.get('content-length')) > 1048576) broken('oversized');
       if (!response.body) return !list && EMPTY_OK.includes(response.status) ? {} : broken('bad-json');

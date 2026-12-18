@@ -97,6 +97,7 @@ If policy denies minting, or the resolver cannot supply a usable token, it fails
 | `policy-disabled`, `policy-invalid`, `auth-refused` | Check the enabled policy, exact public slug and repository ID, installed App/operation permissions, and filesystem ownership/ACLs. Don't share the PEM or raw policy in a support report. |
 | `target-refused` for push, delete, Ready or merge | Check the exact commit SHA and target, the relevant per-repository opt-in, and operation preconditions in the broker reference. GitHub rules still govern remote writes. |
 | `outcome-unknown`, `broker-timeout`, `verification-failed` | Keep the operation ID and check it with `github_verify`. Do not repeat an unresolved write or delete the receipt or lock to make it retry. |
+| `http-422-refs-unreadable` on `pr.create` | Check access to both branch refs. On private repositories the broker requests `Contents: read` in addition to `Pull requests: write` for creation. Other recognized GitHub validation codes appear as fixed `http-422-*` causes; an unrecognized response stays `http-422`. No provider text is returned. |
 | `gh` cannot load configuration | If App reads are intended, check that `token.read` is allowed, the profile path is protected, and the process was started in a supported session. Do not copy the token out of `hosts.yml` or point a long-lived process at one generation. If you intentionally want normal `gh` behavior, disable `read_token`. |
 
 ## Development and license

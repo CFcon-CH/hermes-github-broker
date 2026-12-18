@@ -40,13 +40,19 @@ export const HANDLERS: Record<Operation, Handler> = {
  * this set, and refuses a token that carries anything beyond it and metadata:read.
  * Labels on a new pull request are written through the issue labels of that PR.
  */
-export function permissionsFor(operation:Operation, labels:boolean):Permissions {
+export function permissionsFor(operation:Operation, labels:boolean, privateWrite=false):Permissions {
   if (operation.startsWith('issue.')) return {issues:'write'};
   if (operation==='branch.push'||operation==='pr.merge'||operation==='branch.delete') return {contents:'write'};
   // contents:write for pr.ready is a hypothesis, not documented by GitHub: see the README.
   if (operation==='pr.ready') return {pull_requests:'write',contents:'write',actions:'read',checks:'read',statuses:'read'};
   if (operation.startsWith('run.')) return {actions:'write'};
-  return operation==='pr.create' && labels ? {pull_requests:'write', issues:'write'} : {pull_requests:'write'};
+  const permissions:Permissions = {pull_requests:'write'};
+  if (operation==='pr.create') {
+    // GitHub checks visibility of both refs before creating a private pull request.
+    if (privateWrite) permissions.contents = 'read';
+    if (labels) permissions.issues = 'write';
+  }
+  return permissions;
 }
 /** The public commit identity of a runtime's bot, as GitHub attributes it. */
 export function botIdentity(identity:Identity):{name:string; email:string} {
