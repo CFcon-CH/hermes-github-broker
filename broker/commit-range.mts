@@ -55,9 +55,9 @@ function entries(body:Buffer, rawLength:number):[string,string,string][] {
   }
   return out;
 }
-/** Every commit reachable from `start`, refused when one is missing. */
-function ancestry(commits:Map<string,Commit>, start:string):Set<string> {
-  const seen=new Set<string>(), stack=[start];
+/** Every commit reachable from any of `starts`, refused when one is missing. */
+function ancestry(commits:Map<string,Commit>, ...starts:string[]):Set<string> {
+  const seen=new Set<string>(), stack=starts;
   for (let sha;(sha=stack.pop())!==undefined;) {
     if (seen.has(sha)) continue;
     seen.add(sha);stack.push(...(commits.get(sha) ?? fail('target-refused')).parents);
@@ -66,16 +66,20 @@ function ancestry(commits:Map<string,Commit>, start:string):Set<string> {
 }
 /**
  * Bot authorship and the workflow check of a push, from hash-verified bytes only: git does not verify an
- * object's hash on read, so it only lists and fetches objects here. Every commit reachable from sha but
- * not from base must carry an allowed bot email as author and committer and must leave `.github/workflows`
- * as every parent had it; the remote branch tip `current` must be an ancestor of sha (fast-forward).
+ * object's hash on read, so it only lists and fetches objects here. Every commit reachable from `sha`
+ * but not reachable from `base` or the remote branch tip `current` must carry an allowed bot email as author
+ * and committer and must leave `.github/workflows` as every parent had it. If present, `current`
+ * must be an ancestor of sha (fast-forward).
  */
 export function checkRange(git:Git, read:Read, {sha, base, current, emails}:{sha:string; base:string; current?:string; emails:string[]}):void {
-  const listed=git(['rev-list',sha,base,...(current?[current]:[])])?.split('\n');
+  const bases=current?[base,current]:[base];
+  const listed=git(['rev-list',sha,...bases])?.split('\n');
   if (!listed?.every(line=>sameObjectFormat(line,sha))) fail('target-refused');
   const commits=new Map([...verified(read,listed,'commit')].map(([k,v])=>[k,parseCommit(v,k)]));
-  const known=ancestry(commits,base), reachable=ancestry(commits,sha), added=[...reachable].filter(c=>!known.has(c));
-  if (added.length>MAX_COMMITS || current && !reachable.has(current)) fail('target-refused');
+  const reachable=ancestry(commits,sha);
+  if (current && !reachable.has(current)) fail('target-refused');
+  const known=ancestry(commits,...bases), added=[...reachable].filter(c=>!known.has(c));
+  if (added.length>MAX_COMMITS) fail('target-refused');
   const commit=(c:string)=>commits.get(c)!;
   for (const c of added) { const {author,committer}=commit(c); if (![author,committer].every(e=>emails.includes(e.toLowerCase()))) fail('target-refused'); }
   const roots=verified(read,added.flatMap(c=>[c,...commit(c).parents]).map(c=>commit(c).tree),'tree');

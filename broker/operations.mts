@@ -13,7 +13,7 @@ import { branchDeleteHandler } from './branch-delete.mts';
 import { readyHandler } from './ready.mts';
 export type Dependencies = {root?:string; fetch?:typeof fetch; now?:()=>number; cwd?:string; push?:{url?:string; helperScript?:string; git?:(dir:string, args:string[], env:NodeJS.ProcessEnv)=>Promise<{ok:boolean; out:string}>}; env?:NodeJS.ProcessEnv};
 /** Everything one operation needs after policy, admission and authentication; `permit` creates the operation's one credential grant (see ReceiptStore.permit) and returns its nonce and remover. */
-export type Context = {http:Http; token:string; target:Record<string,unknown>; request:Request; identity:Identity; repo:Identity['repositories'][number]; runtime:Runtime; now:number; deps:Dependencies; permit:()=>{nonce:string; revoke:()=>void}};
+export type Context = {http:Http; token:string; target:Record<string,unknown>; request:Request; identity:Identity; repo:Identity['repositories'][number]; runtime:Runtime; now:number; deps:Dependencies; permit:()=>{nonce:string; revoke:()=>void}; pushLease?:string};
 export type Kind = 'issue'|'push'|'pull'|'run'|'branch';
 export type Handler = {
   kind:Kind;

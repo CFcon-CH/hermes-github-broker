@@ -87,8 +87,15 @@ The clean repository uses the same Git object format as the requested ID and
 the checkout (SHA-256 requires `core.repositoryFormatVersion=1` and
 `extensions.objectFormat=sha256`). Git runs there with a constructed
 environment, so no configuration, hook, ref,
-shallow file, proxy or TLS variable of the session or user applies. The bases of
-the fast-forward and authorship checks come from GitHub's readback only. `credential.mts` is the git credential helper
+shallow file, proxy or TLS variable of the session or user applies. The remote
+tips come from GitHub's readback only. On an existing branch, the proposed head
+must contain that branch's tip, and authorship, workflows and the 256-commit
+limit apply only to commits reachable from the proposed head but from neither
+remote tip. On a new branch, only the remote default branch tip is excluded.
+The fixed push supplies an exact lease for the target tip (or absence) observed
+in preflight, so an intervening ref change cannot invalidate the checked range.
+The lease does not replace the independent fast-forward check.
+`credential.mts` is the git credential helper
 behind `github-<runtime>-credential.mts`: it answers only `get` for an
 allowlisted `https://github.com/<slug>.git` while the broker holds the lock of
 that operation's pending `branch.push` receipt admitted within 120 s, redeems
