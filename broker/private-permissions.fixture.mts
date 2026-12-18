@@ -8,6 +8,8 @@ const routes = [
   route('GET', /^\/$/, ['metadata','read']),
   route('GET', /^\/rules\/branches\//, ['metadata','read']),
   route('GET', /^\/(?:git\/ref|branches)\//, ['contents','read']),
+  route('GET', /^\/compare\//, ['contents','read']),
+  route('POST', /^\/git\/refs$/, ['contents','write']),
   route('GET', /^\/pulls(?:\/\d+)?$/, ['pull_requests','read']),
   route('POST', /^\/pulls$/, ['pull_requests','write']),
   route('PATCH', /^\/pulls\/\d+$/, ['pull_requests','write']),

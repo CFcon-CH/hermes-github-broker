@@ -38,6 +38,7 @@ The binding does not authenticate arbitrary callers sharing the same OS account.
 | `run.cancel` | required runId |
 | `pr.merge` | required prNumber and sha (the full PR head ID) |
 | `branch.delete` | required branch, sha (the branch head) and prNumber (a closed pull request of this branch) |
+| `tag.create` | required tag (a release version) and sha (a full commit ID) |
 | `token.read` | none, and no repository: `{"operationId":…,"operation":"token.read"}` |
 
 Each operation authenticates with an exact installation-token permission set,
@@ -49,6 +50,7 @@ Git calls covered by each token:
 | --- | --- |
 | `issue.*` | `issues: write` |
 | `branch.push` | `contents: write` |
+| `tag.create` | `contents: write`; standalone `verify` uses only `contents: read` |
 | `pr.merge` | `contents: write`, plus `pull_requests: read` for a private repository, including `verify` |
 | `branch.delete` | `contents: write`, plus `pull_requests: read` for admission on a private repository; standalone `verify` only reads the ref |
 | `pr.create` | `pull_requests: write`, plus `contents: read` for private creation (not standalone `verify`) and `issues: write` when labels are given |
@@ -61,9 +63,9 @@ The separate Git credential helper token remains `contents: write` only for
 both push and deletion, including on private repositories. Public operation
 token requests are unchanged.
 
-There is no auto-merge, force-push, tag push or `workflows` permission, and the
+There is no auto-merge, force-push, Git tag push or `workflows` permission, and the
 only branch deletion is `branch.delete` of a closed pull request's head branch.
-`pr.merge` and `pr.ready` require separate per-repository opt-ins.
+`pr.merge`, `pr.ready` and `tag.create` require separate per-repository opt-ins.
 
 `contents: write` on `pr.ready` is a hypothesis, not documented behaviour. Every
 observed `pr.ready` that ended `outcome-unknown` with the PR still a draft was on
@@ -86,6 +88,34 @@ prefix, `..`, ref prefix or trailing dot). A `sha` is a full lowercase hex Git
 object ID: 40 characters for SHA-1 or 64 for SHA-256. IDs checked in a single
 operation must use the same format. Draft and failedOnly are booleans. Pull
 request state is `open` or `closed`.
+
+## Release-tag creation
+
+The operator must add `tag.create` to the runtime's version 2 `operations` and
+`"tag":{"pattern":"semver"}` to the target repository entry. The `tag` object
+accepts no other fields or pattern, and both opt-ins are required for creation.
+The tool takes `tag` and `sha`: names are at most 200 characters, exactly
+`vMAJOR.MINOR.PATCH` with optional SemVer pre-release identifiers, no leading
+zeros in numeric parts and no build metadata (for example, `v2.4.0-rc.1`).
+
+GitHub's default branch ref must resolve to a commit in the same object format as
+`sha`. A [comparison](https://docs.github.com/en/rest/commits/commits#compare-two-commits)
+from that exact tip to `sha` must confirm `sha` as the merge base, with HEAD
+behind or identical. The broker uses the comparison summary, not the capped
+commit list, and requests page 2 to omit the changed-file list. This is a
+check before creation, not an atomic condition on the default branch ref;
+the resulting tag always points to the exact admitted `sha`.
+
+An existing lightweight tag with the same name and commit settles without a
+write. An annotated tag or a different commit is refused. A durable receipt
+precedes the single `POST /git/refs` for an absent tag. The broker reads the ref
+back even after HTTP 422 and accepts only the exact name, type `commit`, and
+commit ID. After an unclear answer, keep the operation ID and call `verify`;
+never issue a new create call as a retry. Verification proves the ref state,
+not who created it or whether a workflow ran. The broker never requests
+Workflows write; see the [permission audit](PERMISSIONS.md#operation-calls).
+
+## Read-only CLI token
 
 `token.read` is the one operation that writes nothing and returns a secret. It
 requires `token.read` in the runtime's policy `operations` (version 2; else
@@ -409,7 +439,7 @@ known value wins:
 exception messages.
 
 Version 1 receipts record issue operations; version 2 receipts add `kind`
-(`push`, `pull`, `run`, `branch`) and the public targets `branch`, `sha`, `prNumber`,
+(`push`, `pull`, `run`, `branch`, `tag`) and the public targets `branch`, `tag`, `sha`, `prNumber`,
 `runId`, `attempt` and `admittedAt`, for `pr.merge` the merge commit `mergeSha`, and
 for `branch.delete` its `result`. A Ready receipt also binds the base ref, PR
 node ID and original workflow run time and records a checked acknowledgment.
@@ -418,15 +448,18 @@ Durable receipts store payload/field hashes and necessary public target IDs, nev
 bodies or secrets. An exclusive operation lock is never stolen based on age.
 Pending operations with unknown outcomes cannot replay. Known IDs survive
 readback failures. A matching repeated write returns its receipt or verifies a
-known target; a changed payload under the same operationId conflicts. Explicit
+known target (an unsettled `tag.create` requires `verify`); a changed payload
+under the same operationId conflicts. Explicit
 `verify` reads a protected existing snapshot without acquiring or releasing the
 mutation lock. It always authenticates and reads the target again, including
 when the saved status is already verified, and never mutates an issue/comment
 or creates/writes a receipt, directory or lock. A successful invocation returns
 verified with the exact checked IDs while leaving saved known/verified bytes
 unchanged. A failed verification exposes no saved IDs or successful attribution.
-Missing state refuses; pending state remains outcome-unknown without provider
-work. Token acquisition may still use GitHub's token endpoint.
+Missing state refuses. A pending tag receipt already contains the exact name
+and commit, so standalone `verify` can check it without changing the receipt.
+Other pending state remains outcome-unknown without provider work. Token
+acquisition may still use GitHub's token endpoint.
 
 A terminated writer's retained lock still blocks mutation retries. Explicit
 read-only verify can check its known target without removing that lock; its

@@ -11,8 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugin import runner
-from plugin.runner import MAX_OUTPUT, ChildFailed, kill_tree, read_to_eof, run_child
+from plugin import child_process as runner
+from plugin.child_process import MAX_OUTPUT, ChildFailed, kill_tree, read_to_eof, run_child
 
 PYTHON = os.path.realpath(sys.executable)
 RECEIPT = '{"ok":true}'

@@ -129,7 +129,7 @@ test('private identity calls no API; token.read is accepted for reads and refuse
 });
 
 test('public installation permission payloads remain byte-identical for writes and verify',()=>{
-  const baseline:Record<Operation,object> = {
+  const baseline:Record<Exclude<Operation,'tag.create'>,object> = {
     'issue.create':issues,'issue.comment':issues,'issue.update':issues,'branch.push':contents,
     'pr.create':pulls,'pr.update':pulls,'pr.comment':pulls,'pr.merge':contents,'branch.delete':contents,
     'run.cancel':actions,'run.rerun':actions,

@@ -37,7 +37,8 @@ export async function execute(runtime:Runtime, text:string, deps:Dependencies={}
     if(!isVerify) publicIds=safe();
     if (receipt && !isVerify && receipt.digest!==store.digest(request)) fail('operation-conflict');
     if (receipt?.status==='verified' && !isVerify) return done();
-    if (receipt?.status==='pending') fail('outcome-unknown');
+    // A tag intent has the exact ref and commit even if the POST answer was lost.
+    if (operation==='tag.create' ? receipt && !isVerify : receipt?.status==='pending') fail('outcome-unknown');
     const key=await readProtected(path.join(root,'keys'),identity.keyRef,16384,root);
     const http=transport(deps.fetch,handler.requests??10), now=(deps.now??Date.now)();
     const labels=isVerify?Object.hasOwn(receipt!.fieldHashes,'labels'):!!request.labels;
@@ -55,7 +56,7 @@ export async function execute(runtime:Runtime, text:string, deps:Dependencies={}
     }
     if(!isVerify) publicIds=safe();
     /* c8 ignore next */ // Defensive: every path above leaves a receipt.
-    if (!receipt || receipt.status==='pending') fail('outcome-unknown');
+    if (!receipt || receipt.status==='pending' && operation!=='tag.create') fail('outcome-unknown');
     await handler.readback(context,receipt);
     if(!isVerify) {receipt.status='verified';store.write(receipt);}
     return done();

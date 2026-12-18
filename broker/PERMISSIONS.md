@@ -42,6 +42,7 @@ standalone `verify` for that operation. `verify` skips admission and mutation.
 | `run.rerun` | `GET /actions/runs/{id}` — Actions read | `POST /actions/runs/{id}/rerun` or `POST /actions/runs/{id}/rerun-failed-jobs` — Actions write | `GET /actions/runs/{id}` — Actions read |
 | `run.cancel` | `GET /actions/runs/{id}` — Actions read | `POST /actions/runs/{id}/cancel` — Actions write | `GET /actions/runs/{id}` — Actions read |
 | `branch.push` | `GET /git/ref/heads/{branch}` for topic and default branch — Contents read | Git HTTPS push³ — Contents write | `GET /git/ref/heads/{branch}` — Contents read |
+| `tag.create` | `GET /git/ref/heads/{default}`, `GET /compare/{tip}...{sha}`, and `GET /git/ref/tags/{tag}` — Contents read | [`POST /git/refs`][create-ref] — Contents write⁴ | `GET /git/ref/tags/{tag}` — Contents read; standalone `verify` requests only read |
 | `branch.delete` | `GET /pulls` with head filter, then base filter — Pull requests read; `GET /rules/branches/{branch}` — Metadata read; `GET /git/ref/pull/{n}/head` and `GET /branches/{branch}` — Contents read | Git HTTPS leased deletion³ — Contents write; no REST deletion | `GET /git/ref/heads/{branch}` — Contents read |
 
 1. GitHub's [REST App permissions table][rest] lists `GET /pulls/{n}` under
@@ -65,6 +66,13 @@ standalone `verify` for that operation. `verify` skips admission and mutation.
    credential helper mints its own Contents-write token and makes only the
    authentication calls above. It does not call the PR API. The broker never
    sends its separate admission token to Git.
+4. [Create a reference][create-ref] lists two permission sets for App installation
+   tokens: Contents write alone, or Contents write plus Workflows write. It does
+   not document precisely when a target involving `.github/workflows` requires
+   the latter set. The broker only tags commits GitHub reports as already on the
+   default branch and never requests Workflows write or retries with more scope
+   if GitHub refuses. See also [Compare two commits][compare]. A ref readback
+   does not prove that a tag-triggered workflow ran.
 
 Sources: [REST App permissions][rest], [Issues][issues], [Issue comments][comments],
 [Pull requests][pulls], [Workflow runs][runs], [Rules][rules], [Git refs][refs], and
@@ -84,4 +92,6 @@ Sources: [REST App permissions][rest], [Issues][issues], [Issue comments][commen
 [runs]: https://docs.github.com/en/rest/actions/workflow-runs?apiVersion=2026-03-10
 [rules]: https://docs.github.com/en/rest/repos/rules?apiVersion=2026-03-10
 [refs]: https://docs.github.com/en/rest/git/refs?apiVersion=2026-03-10
+[create-ref]: https://docs.github.com/en/rest/git/refs?apiVersion=2026-03-10#create-a-reference
+[compare]: https://docs.github.com/en/rest/commits/commits?apiVersion=2026-03-10#compare-two-commits
 [branches]: https://docs.github.com/en/rest/branches/branches?apiVersion=2026-03-10

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { DELETE_RESULTS, exact, fail, GITHUB_OPERATIONS, ISSUE_OPERATIONS, matches, nodeId, object, oneOf, positive, payload, refName, sameObjectFormat, SHA } from './contract.mts';
+import { DELETE_RESULTS, exact, fail, GITHUB_OPERATIONS, ISSUE_OPERATIONS, matches, nodeId, object, oneOf, positive, payload, refName, releaseTag, sameObjectFormat, SHA } from './contract.mts';
 import type { Operation, Request, Runtime } from './contract.mts';
 import { protectedDirectory, readProtectedSync } from './key-access.mts';
 import { checkWindowsAccess } from './windows-access.mts';
@@ -9,9 +9,9 @@ import { utcSecond } from './transport.mts';
 // Version 1 records an issue operation; version 2 a push, pull request or run
 // operation, with its kind and public targets (a merge adds the merge commit
 // `mergeSha` when GitHub answered; a branch deletion its `result`; Ready its checked acknowledgment). Neither holds a body or token.
-export type Receipt = {version:1|2; kind?:'push'|'pull'|'run'|'branch'; digest:string; operation:Operation; status:'pending'|'known'|'verified'; fieldHashes:Record<string,string>; issueNumber?:number; targetId?:number;
+export type Receipt = {version:1|2; kind?:'push'|'pull'|'run'|'branch'|'tag'; digest:string; operation:Operation; status:'pending'|'known'|'verified'; fieldHashes:Record<string,string>; issueNumber?:number; targetId?:number;
   branch?:string; sha?:string; prNumber?:number; runId?:number; attempt?:number; admittedAt?:number; mergeSha?:string; result?:typeof DELETE_RESULTS[number];
-  base?:string; nodeId?:string; runCreatedAt?:string; readyConfirmed?:true};
+  base?:string; nodeId?:string; runCreatedAt?:string; readyConfirmed?:true; tag?:string};
 const KIND:Record<string,Receipt['kind']>={'branch.push':'push','pr.create':'pull','pr.update':'pull','pr.comment':'pull','run.rerun':'run','run.cancel':'run','pr.merge':'pull','branch.delete':'branch','pr.ready':'pull'};
 const hash = (value:unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export class ReceiptStore {
@@ -69,6 +69,10 @@ export class ReceiptStore {
       if (r.version===1) {
         exact(r,['version','digest','operation','status','fieldHashes','issueNumber','targetId']);
         if (!oneOf(r.operation,ISSUE_OPERATIONS)) fail('receipt-invalid');
+      } else if (r.operation==='tag.create') {
+        exact(r,['version','kind','digest','operation','status','fieldHashes','tag','sha']);
+        if (r.version!==2 || r.kind!=='tag' || !releaseTag(r.tag) || !matches(r.sha,SHA)) fail('receipt-invalid');
+        exact(object(r.fieldHashes),[]);
       } else {
         const common = ['version','kind','digest','operation','status','fieldHashes','targetId','branch','sha','prNumber'];
         exact(r,[...common,...(r.operation==='pr.ready' ? ['base','nodeId','runCreatedAt','readyConfirmed'] : ['runId','attempt','admittedAt','mergeSha','result'])]);
@@ -110,6 +114,7 @@ function exclusive(file:string, root:string, content=''):void {
 }
 // A settled receipt names its target: issue and PR number with target ID, branch with sha (a deletion also its PR), or run with attempt.
 function known(r:Receipt):boolean {
+  if (r.kind==='tag') return true; // Targets are validated even in a pending receipt.
   if (r.operation==='pr.ready') return readyTargets(r) && r.readyConfirmed===true;
   if (r.kind==='push') return !!r.branch && !!r.sha;
   if (r.kind==='branch') return !!r.branch && !!r.sha && positive(r.prNumber);
