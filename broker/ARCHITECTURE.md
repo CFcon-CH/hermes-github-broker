@@ -76,14 +76,17 @@ and `v*` branches, bot authorship of every new commit, no `.github/workflows`
 path) and the fixed push command, run by system Git from a fixed path with a fixed
 child `PATH` (`git-unavailable` when absent). `commit-range.mts` makes the
 preflight's decisions from hash-verified bytes: git only lists and fetches
-objects, Node recomputes the SHA-1 of every commit and of the root and `.github`
+objects, Node recomputes the SHA-1 or SHA-256 of every commit and of the root and `.github`
 trees it decides on, and derives ancestry, authorship, the fast-forward and the
 workflow check itself, because git does not verify object hashes on read.
 Preflight and push each build a broker-owned clean bare repository (`mkdtemp`
 under the checked private root, removed in `finally`; leftovers older than ten
 minutes are swept) that borrows
-only the checkout's objects through alternates, with commit-graph and bitmaps off,
-and run git there with a constructed environment, so no configuration, hook, ref,
+only the checkout's objects through alternates, with commit-graph and bitmaps off.
+The clean repository uses the same Git object format as the requested ID and
+the checkout (SHA-256 requires `core.repositoryFormatVersion=1` and
+`extensions.objectFormat=sha256`). Git runs there with a constructed
+environment, so no configuration, hook, ref,
 shallow file, proxy or TLS variable of the session or user applies. The bases of
 the fast-forward and authorship checks come from GitHub's readback only. `credential.mts` is the git credential helper
 behind `github-<runtime>-credential.mts`: it answers only `get` for an
@@ -124,8 +127,8 @@ stops a session running as the same OS account from doing B or C; only a host
 permission rule that allows an agent nothing but the broker entry point does. After a crash mid-push the grant and
 the retained lock remain usable until the 120 s window ends. Forged object bytes
 at push time cost the operation (`outcome-unknown`). The preflight is linear in
-history (refused above 256 MB of commit data) and relies on SHA-1 collision
-resistance in Node, without collision detection. Operator
+history (refused above 256 MB of commit data). For legacy SHA-1 repositories it
+relies on SHA-1 collision resistance in Node, without collision detection. Operator
 `pre-push` hooks, including a system-level `core.hooksPath`, do not run on a
 broker push. The push supports no proxy and no system-level TLS settings (on Git
 for Windows the system `http.sslBackend` no longer applies). Commit-graph files

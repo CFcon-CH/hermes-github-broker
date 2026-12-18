@@ -89,7 +89,7 @@ export function fakeGithub(selected:'claude'|'codex', refs:(branch:string)=>stri
   const bot=BOTS[selected==='claude'?0:1], appId=selected==='claude'?11:12, installationId=selected==='claude'?44:45;
   const calls:Call[]=[], all={actions:'write',checks:'read',contents:'write',issues:'write',metadata:'read',pull_requests:'write',workflows:'write'};
   const control={extraScope:false,wrongAuthor:false,dropLabels:false,runStatus:'completed',attemptAfter:2,conclusion:'cancelled',actorId:bot.id,
-    mergeAnswer:'ok' as 'ok'|'lost'|'noop'|number,mergedBy:undefined as unknown,omitMergeCommitSha:false,
+    mergeAnswer:'ok' as 'ok'|'lost'|'noop'|number,mergedBy:undefined as unknown,omitMergeCommitSha:false,mergeSha:MERGED,
     rules:[] as unknown[],protectedBranch:false as unknown,pullRefs:new Map<number,string|null>()};
   const user={id:bot.id,login:bot.login,type:'Bot'};
   const pulls=new Map<number,any>(), comments=new Map<number,any>();
@@ -129,10 +129,10 @@ export function fakeGithub(selected:'claude'|'codex', refs:(branch:string)=>stri
       const pr=pulls.get(Number(merge[1])),answer=control.mergeAnswer;
       if (!pr) return json({message:'Not Found'},404);
       if (typeof answer==='number') return json({message:'synthetic refusal'},answer);
-      if (answer!=='noop') Object.assign(pr,{state:'closed',merged:true,merged_by:control.mergedBy??user,merge_commit_sha:MERGED});
+      if (answer!=='noop') Object.assign(pr,{state:'closed',merged:true,merged_by:control.mergedBy??user,merge_commit_sha:control.mergeSha});
       if (answer!=='noop' && control.omitMergeCommitSha) delete pr.merge_commit_sha;
       if (answer==='lost') throw new Error('synthetic lost answer');
-      return json({sha:MERGED,merged:answer!=='noop',message:'synthetic'});
+      return json({sha:control.mergeSha,merged:answer!=='noop',message:'synthetic'});
     }
     const pull=/^\/repos\/example\/project\/(?:pulls|issues)\/(\d+)$/.exec(endpoint);
     if (pull) {

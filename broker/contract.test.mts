@@ -58,6 +58,18 @@ test('enum and sha fields take strings only, never a one-element array', async (
   const merge = { operationId: id, repository: 'example/project', operation: 'pr.merge', prNumber: 7, sha: ['a'.repeat(40)] };
   assert.throws(() => parseRequest(JSON.stringify(merge)), /invalid-request/);
 });
+test('every SHA-taking request requires exactly 40 or 64 lowercase hex characters', async () => {
+  const { parseRequest } = await import('./contract.mts');
+  for (const operation of ['pr.merge','pr.ready','branch.push','branch.delete']) {
+    const input = {operationId:id, repository:'example/project', operation,
+      ...(operation.startsWith('branch.') ? {branch:'feat/x'} : {}),
+      ...(operation!=='branch.push' ? {prNumber:7} : {})};
+    for (const sha of ['a'.repeat(40),'a'.repeat(64)]) assert.equal(parseRequest(JSON.stringify({...input,sha})).sha,sha);
+    for (const sha of ['a'.repeat(41),'a'.repeat(63),'a'.repeat(65),'A'.repeat(64),'a'.repeat(64)+'\n']) {
+      assert.throws(()=>parseRequest(JSON.stringify({...input,sha})),{message:'invalid-request'});
+    }
+  }
+});
 test('refName admits exactly the branch names of the list the plugin schema is tested against', async () => {
   const { refName } = await import('./contract.mts');
   const { cases } = JSON.parse(fs.readFileSync(new URL('../tests/branch-names.json', import.meta.url), 'utf8')) as { cases: [string, boolean][] };

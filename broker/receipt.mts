@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { DELETE_RESULTS, exact, fail, GITHUB_OPERATIONS, ISSUE_OPERATIONS, matches, nodeId, object, oneOf, positive, payload, refName, SHA } from './contract.mts';
+import { DELETE_RESULTS, exact, fail, GITHUB_OPERATIONS, ISSUE_OPERATIONS, matches, nodeId, object, oneOf, positive, payload, refName, sameObjectFormat, SHA } from './contract.mts';
 import type { Operation, Request, Runtime } from './contract.mts';
 import { protectedDirectory, readProtectedSync } from './key-access.mts';
 import { checkWindowsAccess } from './windows-access.mts';
@@ -73,8 +73,9 @@ export class ReceiptStore {
         const common = ['version','kind','digest','operation','status','fieldHashes','targetId','branch','sha','prNumber'];
         exact(r,[...common,...(r.operation==='pr.ready' ? ['base','nodeId','runCreatedAt','readyConfirmed'] : ['runId','attempt','admittedAt','mergeSha','result'])]);
         if (r.version!==2 || !oneOf(r.operation,GITHUB_OPERATIONS) || r.kind!==KIND[r.operation]) fail('receipt-invalid');
-        if (r.branch!==undefined && !refName(r.branch) || [r.sha,r.mergeSha].some(v=>v!==undefined && !matches(v,SHA)) || [r.prNumber,r.runId,r.attempt,r.admittedAt].some(v=>v!==undefined && !positive(v))
+        if (r.branch!==undefined && !refName(r.branch) || r.sha!==undefined && !matches(r.sha,SHA) || [r.prNumber,r.runId,r.attempt,r.admittedAt].some(v=>v!==undefined && !positive(v))
           || r.result!==undefined && (r.kind!=='branch' || !oneOf(r.result,DELETE_RESULTS))) fail('receipt-invalid');
+        if (r.mergeSha!==undefined && (typeof r.sha!=='string' || !sameObjectFormat(r.mergeSha,r.sha))) fail('receipt-invalid');
         if (r.operation==='pr.ready' && (!readyTargets(r as Receipt) || r.runCreatedAt!==undefined && !utcSecond(r.runCreatedAt)
           || (r.status==='pending' ? r.readyConfirmed!==undefined : r.readyConfirmed!==true))) fail('receipt-invalid');
       }

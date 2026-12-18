@@ -14,11 +14,10 @@ import { ABSENT } from './transport.mts';
 
 const author = 'synthetic-bot@example.invalid';
 
-function tinyHistory() {
+function tinyHistory(format:'sha1'|'sha256'='sha1') {
   const objects = new Map<string, { type: string; bytes: Buffer }>();
   function object(type: 'commit' | 'tree', bytes: Buffer): string {
-    // The Git wire format uses SHA-1 object names.
-    const sha = createHash('sha1').update(`${type} ${bytes.length}\0`).update(bytes).digest('hex'); // NOSONAR S4790
+    const sha = createHash(format).update(`${type} ${bytes.length}\0`).update(bytes).digest('hex'); // NOSONAR S4790: test fixture names Git objects in the selected format.
     objects.set(sha, { type, bytes });
     return sha;
   }
@@ -72,8 +71,8 @@ test('range refuses missing or malformed Git batch answers', () => {
   }
 });
 
-test('range checks parent and topic trees using the same verified object reader', () => {
-  const { base, read, commit, object } = tinyHistory();
+for (const format of ['sha1','sha256'] as const) test(`range checks ${format} parent and topic trees using the verified object reader`, () => {
+  const { base, read, commit, object } = tinyHistory(format);
   const entry = (mode: string, name: string, sha: string) =>
     Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(sha, 'hex')]);
   const subtree = object('tree', Buffer.alloc(0));
@@ -84,6 +83,24 @@ test('range checks parent and topic trees using the same verified object reader'
   const invalid = commit('incomplete tree', [topic], author, malformed);
   assert.throws(() => checkRange(() => [invalid, topic, base].join('\n'), read, { sha: invalid, base, emails: [author] }),
     { code: 'target-refused' });
+});
+
+test('range refuses a mixed-format parent in an otherwise valid SHA-1 commit', () => {
+  const { base, read, commit } = tinyHistory();
+  const topic = commit('mixed parent', [base,'f'.repeat(64)]);
+  assert.throws(() => checkRange(() => `${topic}\n${base}`, read, {sha:topic,base,emails:[author]}), {code:'target-refused'});
+});
+
+test('SHA-256 range rejects mixed rev-list IDs, mismatched batch headers and altered object bytes', () => {
+  const { base, tip, read } = tinyHistory('sha256');
+  const options = {sha:tip,base,emails:[author]}, refused = {code:'target-refused'}, listed = () => `${tip}\n${base}`;
+  assert.throws(() => checkRange(() => `${listed()}\n${'f'.repeat(40)}`, () => assert.fail('mixed listing read objects'), options), refused);
+  assert.throws(() => checkRange(listed, shas => Buffer.concat([Buffer.from('f'.repeat(40)),read(shas)!.subarray(64)]), options), refused);
+  assert.throws(() => checkRange(listed, shas => {
+    const batch = read(shas)!;
+    batch[batch.indexOf(10)+1] ^= 1;
+    return batch;
+  }, options), refused);
 });
 
 test('remote ref reads distinguish absent, exact commit and malformed responses without mutation', async () => {
@@ -99,9 +116,9 @@ test('remote ref reads distinguish absent, exact commit and malformed responses 
       return answer;
     },
   } as Context;
-  assert.equal(await remoteSha(context, branch, 'target-refused'), undefined);
+  assert.equal(await remoteSha(context, branch, sha, 'target-refused'), undefined);
   answer = exact;
-  assert.equal(await remoteSha(context, branch, 'target-refused'), sha);
+  assert.equal(await remoteSha(context, branch, sha, 'target-refused'), sha);
   await pushHandler.readback(context, { branch, sha } as Parameters<typeof pushHandler.readback>[1]);
   await assert.rejects(pushHandler.readback(context, { branch, sha: 'b'.repeat(40) } as Parameters<typeof pushHandler.readback>[1]),
     { code: 'verification-failed' });
@@ -109,9 +126,10 @@ test('remote ref reads distinguish absent, exact commit and malformed responses 
     { ...exact, ref: 'refs/heads/other' }, { ...exact, object: null },
     { ...exact, object: { type: 'tag', sha } }, { ...exact, object: { type: 'commit' } },
     { ...exact, object: { type: 'commit', sha: 'short' } },
+    { ...exact, object: { type: 'commit', sha: 'a'.repeat(64) } },
   ]) {
     answer = invalid;
-    await assert.rejects(remoteSha(context, branch, 'verification-failed'), { code: 'verification-failed' });
+    await assert.rejects(remoteSha(context, branch, sha, 'verification-failed'), { code: 'verification-failed' });
   }
 });
 
@@ -160,7 +178,8 @@ test('clean repository borrows object storage and disposes only its own scratch 
     assert.equal(command, exe);
     if (args[0] === 'rev-parse') {
       assert.equal(options.cwd, worktree);
-      return `${worktree}\n${objects}\n`;
+      assert.equal(args.at(-1), '--show-object-format');
+      return `${worktree}\n${objects}\nsha1\n`;
     }
     assert.deepEqual(args.slice(0, 2), ['--git-dir', options.cwd]);
     assert.equal(path.dirname(options.cwd), root);
@@ -173,7 +192,7 @@ test('clean repository borrows object storage and disposes only its own scratch 
   });
   syncBuiltinESMExports();
   t.after(() => { stub.mock.restore(); syncBuiltinESMExports(); });
-  const repo = cleanRepo(worktree, root);
+  const repo = cleanRepo(worktree, root, 'a'.repeat(40));
   try {
     assert.equal(repo.toplevel, worktree);
     assert.equal(fs.existsSync(stale), false);

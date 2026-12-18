@@ -1,4 +1,4 @@
-import { BrokerError, fail, nodeId, object, UUID } from './contract.mts';
+import { BrokerError, fail, nodeId, object, OBJECT_ID, UUID } from './contract.mts';
 import type { Detail, TransportDetail } from './contract.mts';
 /** The one answer of a GET that was asked to treat 404 as absent. Compare by identity. */
 export const ABSENT: Record<string, unknown> = Object.freeze({});
@@ -18,7 +18,7 @@ export function utcSecond(value:unknown):value is string {
   // Date.parse alone normalizes out-of-range days in otherwise ISO-shaped dates.
   return Number.isFinite(millis) && new Date(millis).toISOString() === value.replace('Z','.000Z');
 }
-const READY_RUNS = new RegExp(`^${REPO_PATH}/actions/workflows/[1-9][0-9]*/runs\\?event=pull_request&head_sha=[0-9a-f]{40}&per_page=${READY_RUN_PAGE}&page=[1-${READY_RUN_PAGES}]$`);
+const READY_RUNS = new RegExp(`^${REPO_PATH}/actions/workflows/[1-9][0-9]*/runs\\?event=pull_request&head_sha=${OBJECT_ID.source}&per_page=${READY_RUN_PAGE}&page=[1-${READY_RUN_PAGES}]$`);
 
 // No operation can submit a caller-provided GraphQL document.
 const READY_PULL_FIELDS = 'id number state merged isDraft headRefOid headRefName baseRefName repository { id } headRepository { id }';

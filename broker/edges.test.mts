@@ -182,7 +182,7 @@ test('branch.push preflight refuses a missing default branch on GitHub',async t=
 
 test('a clean repository needs a git checkout',t=>{
   const root = brokerRoot(t,'claude'), plain = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'github-broker-plain-')));t.after(()=>fs.rmSync(plain,{recursive:true,force:true}));
-  assert.throws(()=>cleanRepo(plain,root),{message:'target-refused'});
+  assert.throws(()=>cleanRepo(plain,root,'a'.repeat(40)),{message:'target-refused'});
 });
 
 test('transport refuses a GraphQL body of the wrong shape and accepts an empty list-free answer',async()=>{

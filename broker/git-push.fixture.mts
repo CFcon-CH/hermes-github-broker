@@ -29,11 +29,11 @@ export function setEnv(t:T, vars:Record<string,string|undefined>):void {
 }
 export const g = (cwd:string, ...args:string[]) => execFileSync('git',args,{cwd,encoding:'utf8',windowsHide:true}).trim();
 /** A bare remote that already holds main, and a work clone with commits on top. */
-export function repos(t:T) {
+export function repos(t:T, format:'sha1'|'sha256'='sha1') {
   const base=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'github-broker-git-')));t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
   const projects=path.join(base,'remote'), bare=path.join(projects,'example','project.git'), work=path.join(base,'work');
-  fs.mkdirSync(path.dirname(bare),{recursive:true});g(base,'init','-q','--bare','-b','main',bare);
-  fs.mkdirSync(work);g(work,'init','-q','-b','main');
+  fs.mkdirSync(path.dirname(bare),{recursive:true});g(base,'init','-q',`--object-format=${format}`,'--bare','-b','main',bare);
+  fs.mkdirSync(work);g(work,'init','-q',`--object-format=${format}`,'-b','main');
   const commit=(file:string, author=email(0), committer=author)=>{
     fs.mkdirSync(path.dirname(path.join(work,file)),{recursive:true});fs.writeFileSync(path.join(work,file),randomUUID());g(work,'add','-A');
     execFileSync('git',['-c','user.name=synthetic','-c',`user.email=${committer}`,'commit','-q','-m','synthetic',`--author=synthetic <${author}>`],{cwd:work,windowsHide:true});
@@ -48,9 +48,9 @@ export const answering = (password=TOKEN) => `for await (const c of process.stdi
  * One runtime's broker and loopback remote. `password` is what the helper answers, `helper` replaces
  * the helper's whole source; `lie` makes the readback see another commit.
  */
-export async function pushSetup(t:T, runtime:'claude'|'codex', options:{password?:string; lie?:boolean; helper?:string}={}) {
-  const r=repos(t), root=brokerRoot(t,runtime), sha=r.commit('src/one.txt',email(runtime==='claude'?0:1));
-  const api=fakeGithub(runtime,b=>options.lie && b==='feat/x' && r.remote(b) ? 'f'.repeat(40) : r.remote(b));
+export async function pushSetup(t:T, runtime:'claude'|'codex', options:{password?:string; lie?:boolean; helper?:string; format?:'sha1'|'sha256'}={}) {
+  const r=repos(t,options.format), root=brokerRoot(t,runtime), sha=r.commit('src/one.txt',email(runtime==='claude'?0:1));
+  const api=fakeGithub(runtime,b=>options.lie && b==='feat/x' && r.remote(b) ? 'f'.repeat(sha.length) : r.remote(b));
   const fake=path.join(r.base,'helper.mjs');
   fs.writeFileSync(fake,options.helper ?? answering(options.password));
   const server=await gitServer(r.projects,TOKEN);t.after(()=>server.close());

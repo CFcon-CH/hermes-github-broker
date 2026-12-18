@@ -61,7 +61,7 @@ export const branchDeleteHandler: Handler = {
     if (receipt.result === 'absent') return {};
     // Known before the push: a lost answer is settled by verify or a retry, never by a second push.
     save({});
-    const ref = `refs/heads/${receipt.branch}`, pushed = await brokerPush(c, false, `:${ref}`, `${ref}:${receipt.sha}`);
+    const ref = `refs/heads/${receipt.branch}`, pushed = await brokerPush(c, receipt.sha!, `:${ref}`, `${ref}:${receipt.sha}`);
     if (pushed.ok) return {result:'deleted'};
     // A `!` status line is git's or the server's definite refusal of this one ref (a stale lease
     // among them): nothing was deleted, and readback reports the branch it finds.
@@ -71,7 +71,7 @@ export const branchDeleteHandler: Handler = {
   known:receipt => typeof receipt.branch === 'string' && typeof receipt.sha === 'string' && positive(receipt.prNumber),
   async readback(c, receipt) {
     if (!receipt.branch || !receipt.sha || !positive(receipt.prNumber)) fail('outcome-unknown');
-    if (await remoteSha(c, receipt.branch, 'verification-failed') !== undefined) fail('verification-failed');
+    if (await remoteSha(c, receipt.branch, receipt.sha, 'verification-failed') !== undefined) fail('verification-failed');
   },
   // `result` only on a verified receipt: a failure, or verify of a receipt not yet verified, names none.
   ids:receipt => ({...pickIds(receipt, ['branch', 'sha', 'prNumber']), ...(receipt.status === 'verified' ? {result:receipt.result ?? 'absent'} : {})}),

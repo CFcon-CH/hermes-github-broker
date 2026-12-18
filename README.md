@@ -17,6 +17,10 @@ Give a Hermes profile a GitHub App identity instead of using the operator's GitH
 
 Every tool takes an `owner/name` repository slug. Targets must be allowlisted public repositories on `github.com`. There is no private-repository or GitHub Enterprise support, force-pushing updates, tag pushing, workflow-file pushing, or auto-merge. Ready and merge are separately enabled for each repository. A pending or unknown result is not an invitation to repeat a write: the plugin generates a fresh `operationId` for each write call. Keep the original ID and call `github_verify` instead. See the [broker reference](broker/README.md) for operation fields, preconditions, errors and receipt semantics.
 
+Tools that ask for a commit ID accept full SHA-1 (40 lowercase hex characters)
+or SHA-256 (64 lowercase hex characters) IDs. A branch push needs a checkout in
+the same object format as the remote.
+
 ## Privacy and data flow
 
 - **Network.** The broker sends HTTPS requests to `api.github.com` (REST and, for Ready, GraphQL) for App and installation checks, token minting, repository/target data, operation payloads and readback. It sends App JWTs and installation tokens to GitHub, not the PEM itself. Branch pushes and deletions use Git over HTTPS to `github.com`; a push uploads the required Git objects, including commit metadata and file contents. Optional session `gh` uses GitHub endpoints for the commands you run. The broker has no telemetry or usage-reporting service. GitHub retains the content and attribution of successful operations under its own policies.
