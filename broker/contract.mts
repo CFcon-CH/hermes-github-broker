@@ -23,8 +23,11 @@ export type RefusalReason = typeof REFUSAL_REASONS[number];
 export const TRANSPORT_DETAILS = ['http-401','http-403','http-404','http-409','http-422','http-429','http-4xx','http-5xx',
   'network','timeout','redirect','oversized','bad-json','other'] as const;
 export type TransportDetail = typeof TRANSPORT_DETAILS[number];
+export const PR_CREATE_DETAILS = ['http-422-missing','http-422-missing-field','http-422-invalid','http-422-already-exists',
+  'http-422-unprocessable','http-422-custom','http-422-refs-unreadable'] as const;
+export type PrCreateDetail = typeof PR_CREATE_DETAILS[number];
 /** Fixed detail of a failure: a transport class or the outcome of the Ready mutation answer. */
-export const DETAILS = [...TRANSPORT_DETAILS,'graphql-forbidden','graphql-not-found','graphql-unprocessable','graphql-other','ready-unconfirmed'] as const;
+export const DETAILS = [...TRANSPORT_DETAILS,...PR_CREATE_DETAILS,'graphql-forbidden','graphql-not-found','graphql-unprocessable','graphql-other','ready-unconfirmed'] as const;
 export type Detail = typeof DETAILS[number];
 /** The closed set a failed mutation step reports as `cause`; never provider text. */
 export const CAUSES = [...ERROR_CODES,...REFUSAL_REASONS,...DETAILS,'receipt-write'] as const;
