@@ -1,4 +1,4 @@
-import { BrokerError, fail, nodeId, pickIds, positive, refName, SHA, slug } from './contract.mts';
+import { BrokerError, fail, nodeId, pickIds, positive, refName, sameObjectFormat, slug } from './contract.mts';
 import type { Detail, RefusalReason } from './contract.mts';
 import type { Context, Handler } from './operations.mts';
 import { pull } from './pulls.mts';
@@ -98,7 +98,7 @@ async function checkHead(c:Context, target:ReadyTarget, runCreatedAt:string):Pro
     .catch((e:unknown) => fail('target-refused','unexpected-answer',e instanceof BrokerError ? e.detail : undefined));
   if (Object.hasOwn(response,'errors')) fail('target-refused','unexpected-answer',graphqlError(response.errors));
   const item = data(data(response.data).node);
-  if (typeof item.headRefOid !== 'string' || !SHA.test(item.headRefOid)) refuse('unexpected-answer');
+  if (!sameObjectFormat(item.headRefOid,target.sha)) refuse('unexpected-answer');
   if (item.headRefOid !== target.sha) refuse('head-moved');
   if (!graphTarget(c,item,target,true)) refuse('pull-not-open-draft');
   const commits = data(item.commits).nodes;
@@ -120,7 +120,7 @@ export const readyHandler:Handler = {
     if (item === ABSENT) refuse('pull-not-found');
     const head = data(item.head), base = data(item.base);
     if (item.number !== prNumber || !positive(item.id) || !nodeId(item.node_id) || !nodeId(c.target.node_id) || !refName(head.ref)
-      || !refName(base.ref) || !repository(c,base.repo) || typeof head.sha !== 'string' || !SHA.test(head.sha)) return refuse('unexpected-answer');
+      || !refName(base.ref) || !repository(c,base.repo) || !sameObjectFormat(head.sha,sha)) return refuse('unexpected-answer');
     if (!repository(c,head.repo)) refuse('foreign-head');
     if (head.sha !== sha) refuse('head-moved');
     const target = {prNumber,sha,targetId:item.id,nodeId:item.node_id,branch:head.ref,base:base.ref};

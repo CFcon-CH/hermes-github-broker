@@ -7,7 +7,7 @@ REPOSITORY = {
     'description': 'Public github.com repository as owner/name. It must be listed in the broker policy.',
 }
 NUMBER = {'type': 'integer', 'minimum': 1}
-SHA = {'type': 'string', 'pattern': '^[0-9a-f]{40}$'}
+SHA = {'type': 'string', 'pattern': '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
 # The broker's refName(): a letter or digit first; no HEAD, "..", "//", "/.", ".lock" component or
 # trailing "/" or "."; at most 200 characters. Lookaheads only, no lookbehind, for any ECMA-262 validator.
 BRANCH = {
@@ -41,7 +41,7 @@ FIELDS = {
     'branch': BRANCH,
     'head': {**BRANCH, 'description': 'Head branch of the pull request, in the same repository.'},
     'base': {**BRANCH, 'description': 'Base branch of the pull request.'},
-    'sha': {**SHA, 'description': 'Full commit SHA, 40 lowercase hex characters.'},
+    'sha': {**SHA, 'description': 'Full Git commit ID: 40 (SHA-1) or 64 (SHA-256) lowercase hex characters.'},
     'draft': {'type': 'boolean'},
     'failedOnly': {'type': 'boolean', 'description': 'Rerun only the failed jobs.'},
     'operationId': {

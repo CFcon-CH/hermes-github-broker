@@ -1,4 +1,4 @@
-import { fail, isBotActor, pickIds, positive, SHA } from './contract.mts';
+import { fail, isBotActor, matches, pickIds, positive, sameObjectFormat, SHA } from './contract.mts';
 import { owner, pull } from './pulls.mts';
 import type { Context, Handler } from './operations.mts';
 // pr.merge merges one open pull request at the exact head the caller names. The
@@ -22,7 +22,10 @@ export const mergeHandler: Handler = {
     // Known before the PUT: a lost answer is settled by verify or a retry, never by a second PUT.
     save({});
     const result = await c.http('PUT', `/repos/${c.repo.slug}/pulls/${c.request.prNumber}/merge`, c.token, {sha:c.request.sha, merge_method:method(c)});
-    return typeof result.sha === 'string' && SHA.test(result.sha) ? {mergeSha:result.sha} : {};
+    if (!matches(result.sha,SHA)) return {};
+    // The write may already have happened; keep the known receipt for later readback, not this answer.
+    if (!sameObjectFormat(result.sha,c.request.sha!)) fail('verification-failed');
+    return {mergeSha:result.sha};
   },
   known:receipt => positive(receipt.prNumber) && positive(receipt.targetId),
   async readback(c, receipt) {
@@ -32,7 +35,7 @@ export const mergeHandler: Handler = {
     // installation token (observed in practice), so it is checked only when present.
     const commit = item.merge_commit_sha;
     if (item.id !== receipt.targetId || item.merged !== true || !isBotActor(c.identity, item.merged_by) || side(item.head).sha !== receipt.sha
-      || (commit != null && (typeof commit !== 'string' || !SHA.test(commit)))) fail('verification-failed');
+      || (commit != null && !sameObjectFormat(commit,receipt.sha))) fail('verification-failed');
   },
   ids:receipt => pickIds(receipt, ['prNumber', 'targetId', 'mergeSha']),
   attribution:() => 'bot-actor',

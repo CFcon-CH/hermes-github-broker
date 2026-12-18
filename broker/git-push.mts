@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { fail, pickIds, refName, SHA } from './contract.mts';
+import { fail, objectFormat, pickIds, refName, sameObjectFormat } from './contract.mts';
 import type { Runtime } from './contract.mts';
 import { ABSENT } from './transport.mts';
 import type { Context, Handler } from './operations.mts';
@@ -65,7 +65,11 @@ export type CleanRepo = {dir:string; toplevel:string; git:Git; read:Read; dispos
 // traversal, so a crafted one could hide a foreign ancestor; bitmaps likewise describe
 // reachability. Both are off. Git still does not verify object hashes on read, so the
 // preflight decides from bytes it hashed itself (commit-range.mts).
-const CLEAN_CONFIG='[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tcommitGraph = false\n[pack]\n\tuseBitmaps = false\n';
+function cleanConfig(format:ReturnType<typeof objectFormat>):string {
+  const sha256=format==='sha256';
+  return `[core]\n\trepositoryformatversion = ${sha256?1:0}\n\tbare = true\n\tcommitGraph = false\n[pack]\n\tuseBitmaps = false\n`
+    + (sha256?'[extensions]\n\tobjectFormat = sha256\n':'');
+}
 const STALE_MS = 10*60000;
 /**
  * A broker-owned bare repository that borrows only the session's objects through
@@ -76,12 +80,14 @@ const STALE_MS = 10*60000;
  * and clean repositories a crashed broker left there are removed after ten minutes. Discovery is
  * the only git call in the session repository, and it has no credential capability.
  */
-export function cleanRepo(cwd:string, root:string):CleanRepo {
-  const [toplevel,objects,extra]=git(cwd,['rev-parse','--path-format=absolute','--show-toplevel','--git-path','objects'])?.split('\n') ?? [];
+export function cleanRepo(cwd:string, root:string, sha:string):CleanRepo {
+  const [toplevel,objects,storage,extra]=git(cwd,['rev-parse','--path-format=absolute','--show-toplevel','--git-path','objects','--show-object-format'])?.split('\n') ?? [];
   // An alternates line starting with # or a quote is special; an absolute path starts with neither.
   /* c8 ignore next */ // Git only names an existing object directory.
   if (!toplevel || !objects || extra!==undefined || /[\r\n]/.test(objects) || !path.isAbsolute(objects) || !fs.statSync(objects,{throwIfNoEntry:false})?.isDirectory()) fail('target-refused');
-  const {dir,dispose}=privateRepo(root,objects);
+  const format=objectFormat(sha);
+  if (storage!==format) fail('target-refused');
+  const {dir,dispose}=privateRepo(root,format,objects);
   const read:Read=shas=>{
     const exe=trustedGit();
     try { return execFileSync(exe,['--git-dir',dir,'cat-file','--batch'],{cwd:dir,env:cleanEnv(dir),input:`${shas.join('\n')}\n`,windowsHide:true,timeout:30000,maxBuffer:256*1024*1024,stdio:['pipe','pipe','ignore']}); }
@@ -94,7 +100,7 @@ export function cleanRepo(cwd:string, root:string):CleanRepo {
  * The broker-owned bare repository of cleanRepo, without objects of its own; `objects` (an absolute
  * object directory) becomes its only alternate. A branch deletion needs no objects and borrows none.
  */
-export function privateRepo(root:string, objects?:string):{dir:string; dispose:()=>void} {
+function privateRepo(root:string, format:ReturnType<typeof objectFormat>, objects?:string):{dir:string; dispose:()=>void} {
   protectedDirectory(root);
   // A live push's repository is younger than its timeouts; an older one is a crash leftover.
   try {
@@ -113,7 +119,7 @@ export function privateRepo(root:string, objects?:string):{dir:string; dispose:(
     fs.mkdirSync(path.join(dir,'refs'));fs.mkdirSync(path.join(dir,'objects','info'),{recursive:true});
     fs.writeFileSync(path.join(dir,'HEAD'),'ref: refs/heads/broker\n');
     if (objects) fs.writeFileSync(path.join(dir,'objects','info','alternates'),`${objects.split(path.sep).join('/')}\n`);
-    fs.writeFileSync(path.join(dir,'config'),CLEAN_CONFIG);
+    fs.writeFileSync(path.join(dir,'config'),cleanConfig(format));
     fs.writeFileSync(path.join(dir,'gitconfig'),'');
   } catch (e) { dispose();throw e; }
   return {dir,dispose};
@@ -139,11 +145,11 @@ export function pushArgs(helper:string, url:string, refspec:string, lease?:strin
 export function helperScript(runtime:Runtime):string {
   return fileURLToPath(new URL(`./github-${runtime}-credential.mts`,import.meta.url));
 }
-export async function remoteSha(c:Context, branch:string, code:'target-refused'|'verification-failed'):Promise<string|undefined> {
+export async function remoteSha(c:Context, branch:string, sha:string, code:'target-refused'|'verification-failed'):Promise<string|undefined> {
   const ref=await c.http('GET',`/repos/${c.repo.slug}/git/ref/heads/${branch}`,c.token,undefined,true);
   if (ref===ABSENT) return undefined;
   const object=ref.object as Record<string,unknown>|null;
-  if (ref.ref!==`refs/heads/${branch}` || object?.type!=='commit' || typeof object.sha!=='string' || !SHA.test(object.sha)) fail(code);
+  if (ref.ref!==`refs/heads/${branch}` || object?.type!=='commit' || !sameObjectFormat(object.sha,sha)) fail(code);
   return object.sha;
 }
 /** git's exit status and its porcelain report (stdout). */
@@ -153,17 +159,17 @@ function run(dir:string, args:string[], env:NodeJS.ProcessEnv):Promise<PushResul
 }
 /**
  * The broker's one git push of an operation, shared by branch.push and branch.delete: in a fresh
- * private repository (with the checkout's objects when `objects` is set), to the repository's
+ * private repository (with the checkout's objects for a push, empty for a leased deletion), to the repository's
  * fixed URL, with only the broker's credential helper and the constructed environment. The
  * operation's one credential grant exists only for the duration of the git child.
  */
-export async function brokerPush(c:Context, objects:boolean, refspec:string, lease?:string):Promise<PushResult> {
+export async function brokerPush(c:Context, sha:string, refspec:string, lease?:string):Promise<PushResult> {
   /* c8 ignore next */ // Production default; tests push to a loopback remote.
   const url=c.deps.push?.url ?? `https://github.com/${c.repo.slug}.git`;
   /* c8 ignore next */ // Production default; tests inject a fake helper.
   const helper=helperCommand(process.execPath,c.deps.push?.helperScript ?? helperScript(c.runtime),c.request.operationId);
   /* c8 ignore next */ // Production defaults; tests inject the checkout and the broker root.
-  const root=c.deps.root ?? canonicalRoot(), repo=objects ? cleanRepo(c.deps.cwd ?? process.cwd(),root) : privateRepo(root);
+  const root=c.deps.root ?? canonicalRoot(), repo=lease ? privateRepo(root,objectFormat(sha)) : cleanRepo(c.deps.cwd ?? process.cwd(),root,sha);
   try {
     // No repository hook runs here: the clean repository has none and no hooksPath.
     // The grant's nonce exists only in this child's environment, never in argv or a file.
@@ -180,10 +186,10 @@ export const pushHandler: Handler = {
     const {branch,sha}=c.request as {branch:string; sha:string}, main=c.target.default_branch;
     if (typeof main!=='string' || !refName(main) || branch===main || branch.startsWith('v')) fail('target-refused');
     /* c8 ignore next */ // Production defaults; tests inject the checkout and the broker root.
-    const repo=cleanRepo(c.deps.cwd ?? process.cwd(),c.deps.root ?? canonicalRoot());
+    const repo=cleanRepo(c.deps.cwd ?? process.cwd(),c.deps.root ?? canonicalRoot(),sha);
     try {
       // Both bases come from GitHub's readback, never from a ref of the caller's checkout.
-      const current=await remoteSha(c,branch,'target-refused'), base=await remoteSha(c,main,'target-refused');
+      const current=await remoteSha(c,branch,sha,'target-refused'), base=await remoteSha(c,main,sha,'target-refused');
       if (!base) fail('target-refused');
       // Bot authorship, workflows and fast-forward, enforced here independently of the runtime.
       /* c8 ignore next */ // Defensive: validatePolicy always sets authorEmails.
@@ -192,12 +198,12 @@ export const pushHandler: Handler = {
     return {branch,sha,admittedAt:c.now};
   },
   async mutate(c, receipt) {
-    if (!(await brokerPush(c,true,`${receipt.sha}:refs/heads/${receipt.branch}`)).ok) fail('outcome-unknown');
+    if (!(await brokerPush(c,receipt.sha!,`${receipt.sha}:refs/heads/${receipt.branch}`)).ok) fail('outcome-unknown');
     return {};
   },
   known:receipt=>typeof receipt.branch==='string' && typeof receipt.sha==='string',
   async readback(c, receipt) {
-    if (await remoteSha(c,receipt.branch!,'verification-failed')!==receipt.sha) fail('verification-failed');
+    if (await remoteSha(c,receipt.branch!,receipt.sha!,'verification-failed')!==receipt.sha) fail('verification-failed');
   },
   ids:receipt=>pickIds(receipt,['branch','sha']),
   attribution:()=>'authenticated-installation',

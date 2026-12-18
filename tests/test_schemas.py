@@ -36,7 +36,6 @@ def test_schemas_are_closed_objects_with_required_repository():
 
 
 def test_contract_constraints():
-    assert schema('github_pr_merge')['parameters']['properties']['sha']['pattern'] == '^[0-9a-f]{40}$'
     assert schema('github_issue_update')['parameters']['properties']['stateReason']['enum'] == [
         'completed', 'not_planned', 'reopened']
     assert schema('github_branch_push')['parameters']['required'] == ['repository', 'checkout', 'branch', 'sha']
@@ -45,6 +44,16 @@ def test_contract_constraints():
 
 def matches(field, value) -> bool:
     return re.fullmatch(field['pattern'], value) is not None
+
+
+@pytest.mark.parametrize('tool', ['github_pr_merge', 'github_pr_ready', 'github_branch_push', 'github_branch_delete'])
+@pytest.mark.parametrize('value, expected', [
+    ('a' * 40, True), ('a' * 64, True), ('a' * 39, False), ('a' * 41, False),
+    ('a' * 63, False), ('a' * 65, False), ('A' * 64, False), ('a' * 64 + '\n', False),
+])
+def test_tool_accepts_only_full_lowercase_object_ids(tool, value, expected):
+    field = schema(tool)['parameters']['properties']['sha']
+    assert matches(field, value) is expected
 
 
 @pytest.mark.parametrize('value, expected', [

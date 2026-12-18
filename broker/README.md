@@ -33,10 +33,10 @@ The binding does not authenticate arbitrary callers sharing the same OS account.
 | `pr.create` | required head, base and title; optional body, draft and labels |
 | `pr.update` | required prNumber and at least one title/body/state/base |
 | `pr.comment` | required prNumber and body |
-| `pr.ready` | required prNumber and sha (the PR head, 40 lowercase hex) |
+| `pr.ready` | required prNumber and sha (the full PR head ID) |
 | `run.rerun` | required runId, optional failedOnly |
 | `run.cancel` | required runId |
-| `pr.merge` | required prNumber and sha (the PR head, 40 lowercase hex) |
+| `pr.merge` | required prNumber and sha (the full PR head ID) |
 | `branch.delete` | required branch, sha (the branch head) and prNumber (a closed pull request of this branch) |
 | `token.read` | none, and no repository: `{"operationId":…,"operation":"token.read"}` |
 
@@ -74,8 +74,10 @@ reported as the updater. Update attribution means authenticated installation
 context plus exact field readback, not independent actor evidence in `issue.user`.
 
 Branch and base names are plain branch names of the same repository (no owner
-prefix, `..`, ref prefix or trailing dot); sha is 40 lowercase hex characters;
-draft and failedOnly are booleans. Pull request state is `open` or `closed`.
+prefix, `..`, ref prefix or trailing dot). A `sha` is a full lowercase hex Git
+object ID: 40 characters for SHA-1 or 64 for SHA-256. IDs checked in a single
+operation must use the same format. Draft and failedOnly are booleans. Pull
+request state is `open` or `closed`.
 
 `token.read` is the one operation that writes nothing and returns a secret. It
 requires `token.read` in the runtime's policy `operations` (version 2; else
@@ -135,15 +137,21 @@ repository (prefix `hermes-github-broker-`; on POSIX owned by the broker and mod
 else `target-refused`), removed in `finally` also on error. Clean repositories
 older than ten minutes in the root, left by a crashed broker, are removed before
 a new one is created. The repository borrows only the checkout's objects through `objects/info/alternates`
-and has no repository configuration beyond `core.bare`, `core.commitGraph=false`
-and `pack.useBitmaps=false`, no hooks, no refs and so no replace refs, no shallow
-file and no grafts. Commit-graph files of the alternate are off because git
-trusts their parent data during traversal: a crafted one could hide a foreign
+and has no hooks, refs (including replace refs), shallow file or grafts. The
+push checkout's `git rev-parse --show-object-format` must agree with the request
+ID. The fresh bare repository uses format version 0 for SHA-1 or version 1 with
+`extensions.objectFormat=sha256` for SHA-256. See Git's [repository format
+extension](https://git-scm.com/docs/hash-function-transition#_repository_format_extension)
+and [`extensions.objectFormat`](https://git-scm.com/docs/git-config#Documentation/git-config.txt-extensionsobjectFormat).
+Deletion uses the same config as its lease ID requires but no alternates.
+`core.commitGraph` and `pack.useBitmaps` are both off. Git would otherwise trust
+parent data in the alternate's commit-graph: a crafted one could hide a foreign
 ancestor from `sha --not <base>`. Git does not verify object hashes on read, so
 git only lists and fetches objects for the preflight: it reads every commit
 reachable from sha and the base, and the root and `.github` trees it decides on,
-through `cat-file --batch`, recomputes each SHA-1 and derives ancestry, authorship,
-the fast-forward and the workflow check from those bytes alone. A forged loose
+through `cat-file --batch`, recomputes each ID in the repository's format and
+derives ancestry, authorship, the fast-forward and the workflow check from those
+bytes alone. A forged loose
 object under a real commit's or tree's name is refused. The push needs no such
 check: GitHub names the objects it receives by their computed hash. Every git child in it gets a constructed
 environment, nothing copied from the broker's: the fixed `PATH`
@@ -196,9 +204,9 @@ broker entry point does. After a
 crash mid-push the grant and the retained lock stay usable until the 120 s window
 ends. Forged object bytes at push time cost the operation (`outcome-unknown`),
 never admit a foreign commit. The preflight reads every commit reachable from sha
-and the base, linear in history, and refuses above 256 MB of commit data; it
-relies on SHA-1 collision resistance in Node, without collision detection
-(GitHub's side has it). Operator `pre-push` hooks do not run on a broker push. The
+and the base, linear in history, and refuses above 256 MB of commit data. For
+legacy SHA-1 repositories, Node recomputes SHA-1 without collision detection.
+Operator `pre-push` hooks do not run on a broker push. The
 push supports no proxy and no system-level TLS setting (on Git for Windows the
 system `http.sslBackend` no longer applies). Commit-graph files are off for the
 reason above. The clean repository lives under the broker's private root; on

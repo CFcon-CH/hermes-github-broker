@@ -45,7 +45,7 @@ export const baseChange = (id:string, createdAt:string, __typename='BaseRefChang
 export const rollup = {state:'SUCCESS',contexts:{totalCount:27}};
 export const request = {operation:'pr.ready',operationId:'16a5f30f-1c0b-40d4-8f20-ded0c4b67f9e',repository:REPO.full_name,prNumber:7,sha:SHA};
 
-export function fixture(t:TestContext, runtime:Exclude<Runtime,'qwen'>='codex', configured=policy()) {
+export function fixture(t:TestContext, runtime:Exclude<Runtime,'qwen'>='codex', configured=policy(), sha=SHA) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-github-broker-ready-test-'));
   const root = path.join(temp, '.hermes', 'github-broker');
   roots.add(root);
@@ -63,13 +63,15 @@ export function fixture(t:TestContext, runtime:Exclude<Runtime,'qwen'>='codex', 
   fs.writeFileSync(path.join(root,'policy.json'), JSON.stringify(configured), {mode:0o600});
 
   const r = policy().runtimes[runtime], prefix = `/repos/${REPO.full_name}`;
+  const initial = {...pr,head:{...pr.head,sha}}, graph = {...gqlPull,headRefOid:sha};
+  const workflow = {...run,head_sha:sha,pull_requests:[{...association,head:{...association.head,sha}}]};
   const state = {
     pulls:0, writes:0, reads:0, auths:0, actions:0, draft:true, tokenRequest:undefined as {permissions:Record<string,string>}|undefined,
     checkVariables:[] as unknown[], hasFailingStatus:false,
-    initial:pr as unknown, initialStatus:200, after:undefined as unknown, runs:(_page:number) => ({workflow_runs:[run],total_count:1}) as unknown,
-    read: {data:{node:{...gqlPull,timelineItems:timeline(),commits:{nodes:[{commit:{oid:SHA,statusCheckRollup:rollup}}]}}}} as unknown,
+    initial:initial as unknown, initialStatus:200, after:undefined as unknown, runs:(_page:number) => ({workflow_runs:[workflow],total_count:1}) as unknown,
+    read: {data:{node:{...graph,timelineItems:timeline(),commits:{nodes:[{commit:{oid:sha,statusCheckRollup:rollup}}]}}}} as unknown,
     beforeMutation: undefined as unknown,
-    reply:(clientMutationId:unknown):unknown => ({data:{markPullRequestReadyForReview:{clientMutationId,pullRequest:{...gqlPull,isDraft:false}}}}),
+    reply:(clientMutationId:unknown):unknown => ({data:{markPullRequestReadyForReview:{clientMutationId,pullRequest:{...graph,isDraft:false}}}}),
   };
   const json = (data:unknown) => Response.json(data);
   const fetcher:typeof fetch = async (url, init) => {
@@ -96,12 +98,12 @@ export function fixture(t:TestContext, runtime:Exclude<Runtime,'qwen'>='codex', 
       assert.equal(init?.method,'GET');
       state.pulls++;
       if (state.draft && state.initialStatus!==200) return new Response(null,{status:state.initialStatus});
-      return json(state.draft ? state.initial : state.after ?? {...pr,draft:false});
+      return json(state.draft ? state.initial : state.after ?? {...initial,draft:false});
     }
     if (endpoint === `${prefix}/actions/workflows/12/runs`) {
       assert.equal(init?.method,'GET');
       assert.equal(target.searchParams.get('event'),'pull_request');
-      assert.equal(target.searchParams.get('head_sha'),SHA);
+      assert.equal(target.searchParams.get('head_sha'),sha);
       assert.equal(target.searchParams.get('per_page'),'25');
       assert.equal(target.searchParams.has('status'),false);
       state.actions++;
@@ -147,7 +149,7 @@ export function fixture(t:TestContext, runtime:Exclude<Runtime,'qwen'>='codex', 
     }
     assert.fail(`Unexpected provider request: ${init?.method} ${endpoint}`);
   };
-  const send = (value:unknown=request, selected=runtime) => execute(selected,JSON.stringify(value),{root,fetch:fetcher,now:()=>1700000000000});
+  const send = (value:unknown={...request,sha}, selected=runtime) => execute(selected,JSON.stringify(value),{root,fetch:fetcher,now:()=>1700000000000});
   const receiptDir = path.join(root,'receipts');
   const receiptPaths = () => fs.readdirSync(receiptDir).filter(name=>name.endsWith('.json')).map(name=>path.join(receiptDir,name));
   const receipts = () => receiptPaths().map(file=>JSON.parse(fs.readFileSync(file,'utf8')));

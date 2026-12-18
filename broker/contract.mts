@@ -48,7 +48,14 @@ export function exact(value: Record<string, unknown>, allowed: string[]): void {
   if (Object.keys(value).some(k => !allowed.includes(k))) fail('invalid-request');
 }
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-export const SHA = /^[0-9a-f]{40}$/;
+export const OBJECT_ID = /(?:[0-9a-f]{40}|[0-9a-f]{64})/;
+export const SHA = new RegExp(`^${OBJECT_ID.source}$`);
+/** Match a full object ID of the same format as a previously validated ID. */
+export function sameObjectFormat(value:unknown, expected:string):value is string {
+  return matches(value,SHA) && value.length === expected.length;
+}
+/** Git's storage format for a validated object ID. */
+export const objectFormat = (sha:string):'sha1'|'sha256' => sha.length === 64 ? 'sha256' : 'sha1';
 /** A string that is one of `allowed`; never a coerced array or object. */
 export function oneOf(value: unknown, allowed: readonly string[]): value is string { return typeof value === 'string' && allowed.includes(value); }
 /** A string matching `pattern`; never a coerced array or object. */

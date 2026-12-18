@@ -18,7 +18,7 @@ function setup(t:T, runtime:'claude'|'codex'='claude', edit:(p:Record<string,any
   api.pulls.set(80,{id:8000,number:80,state:'open',merged:false,draft:false,mergeable:true,merge_commit_sha:null,merged_by:null,
     base:{ref:'main',repo:{full_name:repository}},head:{ref:'feat/m',sha:HEAD,repo:{full_name:repository}},...pr});
   const send=(request:Record<string,unknown>)=>run(JSON.stringify({repository,...request}),{root,fetch:api.fetch});
-  const merge=(operationId=randomUUID())=>send({operationId,operation:'pr.merge',prNumber:80,sha:HEAD});
+  const merge=(operationId=randomUUID(),sha=HEAD)=>send({operationId,operation:'pr.merge',prNumber:80,sha});
   const verify=(operationId:string)=>send({operationId,operation:'verify'});
   const puts=()=>api.calls.filter(c=>c.method==='PUT');
   const receipts=()=>fs.readdirSync(path.join(root,'receipts'));
@@ -36,6 +36,28 @@ for (const [runtime,method] of [['claude','rebase'],['codex','squash']] as const
   assert.deepEqual(s.api.calls.filter(c=>c.url.endsWith('/access_tokens')).map(c=>c.body.permissions),[{contents:'write'}]);
   assert.deepEqual(s.api.mutations().map(c=>c.method),['PUT']);
   assert.equal((await s.merge(operationId)).ok,true);assert.equal((await s.verify(operationId)).ok,true);
+  assert.equal(s.puts().length,1);
+});
+const HEAD256 = 'a'.repeat(64), MERGED256 = 'b'.repeat(64);
+const pull256 = {head:{ref:'feat/m',sha:HEAD256,repo:{full_name:repository}}};
+test('pr.merge binds and verifies SHA-256 object IDs',async t=>{
+  const s=setup(t,'claude',withMerge('rebase'),pull256), id=randomUUID();
+  s.api.control.mergeSha=MERGED256;
+  const result=await s.merge(id,HEAD256);
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.mergeSha,MERGED256);
+  assert.equal(s.puts()[0].body.sha,HEAD256);
+  assert.equal((await s.verify(id)).mergeSha,MERGED256);
+});
+test('pr.merge refuses a mixed-format head before any PUT',async t=>{
+  const s=setup(t,'claude',withMerge('rebase'),pull256);
+  assert.equal((await s.merge()).error,'target-refused');
+  assert.equal(s.puts().length,0);
+});
+test('a mixed-format PUT answer is not evidence of a merge, and mixed readback fails',async t=>{
+  const s=setup(t,'claude',withMerge('rebase'),pull256), id=randomUUID();
+  assert.equal((await s.merge(id,HEAD256)).error,'outcome-unknown');
+  assert.equal((await s.verify(id)).error,'verification-failed');
   assert.equal(s.puts().length,1);
 });
 test('preflight refuses an unmergeable, moved, foreign or non-default-base pull with no PUT and no receipt',async t=>{
@@ -97,7 +119,7 @@ test('a pr.merge receipt admits a SHA-checked mergeSha and its pull kind only',t
   const store=new ReceiptStore(setup(t).root,'claude',11,repository,randomUUID());
   const base={version:2 as const,kind:'pull' as const,digest:'0'.repeat(64),operation:'pr.merge' as const,status:'known' as const,fieldHashes:{},prNumber:80,targetId:8000,sha:HEAD};
   store.write({...base,mergeSha:MERGED});assert.equal(store.read()?.mergeSha,MERGED);
-  for (const bad of [{mergeSha:MERGED.toUpperCase()},{mergeSha:'b'.repeat(39)},{kind:'push'},{targetId:undefined}]) {
+  for (const bad of [{mergeSha:MERGED.toUpperCase()},{mergeSha:'b'.repeat(39)},{mergeSha:MERGED256},{mergeSha:MERGED,sha:undefined},{kind:'push'},{targetId:undefined}]) {
     fs.writeFileSync(store.file,JSON.stringify({...base,...bad}),{mode:0o600});assert.throws(()=>store.read(),{message:'receipt-invalid'},JSON.stringify(bad));
   }
 });
