@@ -28,6 +28,14 @@ test('policy identities, scope and overrides fail closed',()=> {
   for (const bad of [{...policy,approved:true},{...policy,runtimes:{claude:identity,codex:identity}},{...policy,runtimes:{claude:{...identity,repositories:[{slug:'other/project',id:55}]}}}]) assert.throws(()=>validatePolicy(bad,'claude',request));
   assert.throws(()=>validatePolicy(policy,'codex',request));
 });
+for (const version of [1,2]) test(`version ${version} policy accepts only literal true when private is present`,()=> {
+  const policy=(fields:Record<string,unknown>)=>({version,enabled:true,runtimes:{claude:{...identity,repositories:[{...identity.repositories[0],...fields}]}}});
+  assert.deepEqual(validatePolicy(policy({private:true}),'claude',request).repositories[0],{...identity.repositories[0],private:true});
+  for (const value of [false,'true',1,null,[],{},undefined]) {
+    assert.throws(()=>validatePolicy(policy({private:value}),'claude',request),{message:'policy-invalid'});
+  }
+  assert.throws(()=>validatePolicy(policy({visibility:'private'}),'claude',request),{message:'policy-invalid'});
+});
 test('transport fixes origin, version, redirect and bounds with fixed errors',async()=> {
   let count=0;
   const http=transport(async(url,init)=>{count++; assert.equal(url,'https://api.github.com/app');assert.equal(init?.redirect,'error');assert.equal((init?.headers as Record<string,string>)['X-GitHub-Api-Version'],'2026-03-10');return new Response('{"id":1}');});

@@ -1,6 +1,6 @@
 name: github-broker
 version: "0.1.0"
-description: Use a configured GitHub App bot for policy-scoped writes to public GitHub repositories, with readback receipts and optional read-only GitHub CLI access in supported Hermes sessions.
+description: Use a configured GitHub App bot for policy-scoped writes to public and explicitly opted-in private GitHub repositories, with readback receipts and optional read-only GitHub CLI access in supported Hermes sessions.
 requires_hermes: ">=1.0.4"
 author: CFcon-CH
 manifest_version: 2

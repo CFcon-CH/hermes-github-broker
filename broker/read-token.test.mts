@@ -104,6 +104,30 @@ test('a policy that repeats a repository mints for it once',async(t)=>{
   assert.deepEqual(gh.calls[2].body.repository_ids,[55,56]);
 });
 
+test('token.read refuses conflicting visibility policies for the same repository before any request',async(t)=>{
+  const dir=root(t,'claude',r=>{r.claude.repositories.push({...REPOS[0],private:true});}), gh=github('claude');
+  assert.deepEqual(await claude(request(),{root:dir,fetch:gh.fetch}),{ok:false,error:'policy-invalid'});
+  assert.equal(gh.calls.length,0);
+});
+
+test('token.read accepts a mixed public and opted-in private repository list',async(t)=>{
+  const dir=root(t,'codex',r=>{r.codex.repositories[1].private=true;});
+  for (const visibility of ['private',undefined]) {
+    const gh=github('codex',token=>Object.assign(token.repositories[1],{private:true,visibility}));
+    const result=await codex(request(),{root:dir,fetch:gh.fetch});
+    assert.equal(result.ok,true);assert.equal(result.token,SECRET);
+    assert.deepEqual(result.repositories,REPOS.map(r=>r.slug));
+  }
+});
+
+test('token.read refuses a public or internally visible repository in place of an opted-in private one',async(t)=>{
+  const dir=root(t,'codex',r=>{r.codex.repositories[1].private=true;});
+  for (const reported of [{private:false,visibility:'public'},{private:true,visibility:'public'},{private:true,visibility:'internal'}]) {
+    const gh=github('codex',token=>Object.assign(token.repositories[1],reported));
+    assert.deepEqual(await codex(request(),{root:dir,fetch:gh.fetch}),{ok:false,error:'auth-refused'});
+  }
+});
+
 const refusals:[string,(token:Record<string,any>)=>void][] = [
   ['an extra permission',token=>{token.permissions.contents='write';}],
   ['an added scope',token=>{token.permissions.workflows='write';}],

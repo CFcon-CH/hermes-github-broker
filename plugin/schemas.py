@@ -4,7 +4,7 @@ REPOSITORY = {
     'type': 'string',
     # The broker's slug(): neither part starts with a dot.
     'pattern': '^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$',
-    'description': 'Public github.com repository as owner/name. It must be listed in the broker policy.',
+    'description': 'Allowlisted github.com repository as owner/name. Private repositories require policy opt-in.',
 }
 NUMBER = {'type': 'integer', 'minimum': 1}
 SHA = {'type': 'string', 'pattern': '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
@@ -86,7 +86,7 @@ TOOLS = {
                              'Delete the head branch of a closed pull request, at its current head SHA.'),
 }
 
-INTRO = 'GitHub App broker: acts as this profile\'s bot on one allowlisted public repository. '
+INTRO = 'GitHub App broker: acts as this profile\'s bot on one allowlisted repository. '
 
 
 def schema(name: str) -> dict:
