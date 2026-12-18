@@ -54,6 +54,21 @@ test('range verifies synthetic object bytes, accepts a bot fast-forward and reje
     { code: 'target-refused' });
 });
 
+test('range applies the commit limit only to commits absent from both remote tips', () => {
+  const { base, commit, read } = tinyHistory();
+  const extend = (parent: string, count: number) => {
+    const shas = [parent];
+    for (let i = 0; i < count; i++) shas.push(commit(`commit ${i}`, [shas.at(-1)!]));
+    return shas;
+  };
+  const old = extend(base, 257), current = old.at(-1)!;
+  const added = extend(current, 257);
+  const check = (count: number) => checkRange(() => [...old, ...added.slice(1, count+1)].join('\n'), read,
+    {sha: added[count], base, current, emails: [author]});
+  check(256);
+  assert.throws(() => check(257), {code: 'target-refused'});
+});
+
 test('range refuses missing or malformed Git batch answers', () => {
   const { base, tip, read } = tinyHistory();
   const options = { sha: tip, base, emails: [author] };

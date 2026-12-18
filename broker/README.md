@@ -110,22 +110,29 @@ configuration is written.
 write-ahead receipt it refuses (`target-refused`) when the sha is not a local
 commit, the branch is the repository's default branch or starts with `v`, the
 remote branch exists and is not a local ancestor of sha (no fast-forward), the
-remote default branch tip is not available locally, or any commit in
-`sha --not <remote default>` (at most 256) has an author or committer email outside
-the allowed bot emails or touches `.github/workflows` (merge commits are diffed
-against every parent). Both bases, the remote branch and the remote default branch,
+remote default branch tip is not available locally, or any newly added commit
+has an author or committer email outside the allowed bot emails or touches
+`.github/workflows` (merge commits are checked against every parent). The 256-commit
+limit applies to commits reachable from `sha` but not from either the remote
+default branch tip or the existing remote branch tip. For a new branch, only
+the remote default branch tip is excluded. Both remote tips
 come from GitHub's API readback, never from a ref of the checkout. Every git call uses system Git from a fixed path, never
 from `PATH`: `C:\Program Files\Git\cmd\git.exe` or `...\bin\git.exe` on
 Windows, `/usr/bin/git` or `/usr/local/bin/git` elsewhere (owned by root and its
 directory too, neither writable by group or others). Without one, `branch.push`
 fails with `git-unavailable` before the receipt; API operations do not need Git.
-The push itself is one fixed command:
+The push itself is one fixed command. Its exact lease binds an update to the
+branch tip checked in preflight (an empty `<old>` requires a new branch). Git
+rejects a different advertised tip, and the server checks the advertised old
+value again when updating the ref. The lease is not permission to rewrite
+history: preflight still requires the old tip to be an ancestor of `sha`.
 
 ```text
 git -c credential.helper= -c credential.helper=!'<node>' '<broker>/github-<rt>-credential.mts' <operationId>
     -c credential.useHttpPath=true -c http.extraHeader= -c core.askPass=
     -c protocol.ssh.allow=never -c protocol.git.allow=never -c protocol.file.allow=never
-    push --porcelain https://github.com/<slug>.git <sha>:refs/heads/<branch>
+    push --porcelain --force-with-lease=refs/heads/<branch>:<old>
+    https://github.com/<slug>.git <sha>:refs/heads/<branch>
 ```
 
 The checkout is only read once, to find its toplevel and object directory. The
@@ -146,9 +153,9 @@ and [`extensions.objectFormat`](https://git-scm.com/docs/git-config#Documentatio
 Deletion uses the same config as its lease ID requires but no alternates.
 `core.commitGraph` and `pack.useBitmaps` are both off. Git would otherwise trust
 parent data in the alternate's commit-graph: a crafted one could hide a foreign
-ancestor from `sha --not <base>`. Git does not verify object hashes on read, so
+ancestor from the added commit set. Git does not verify object hashes on read, so
 git only lists and fetches objects for the preflight: it reads every commit
-reachable from sha and the base, and the root and `.github` trees it decides on,
+reachable from `sha` and the remote tips, and the root and `.github` trees it decides on,
 through `cat-file --batch`, recomputes each ID in the repository's format and
 derives ancestry, authorship, the fast-forward and the workflow check from those
 bytes alone. A forged loose

@@ -132,11 +132,10 @@ export function helperCommand(node:string, script:string, operationId:string):st
 /**
  * The fixed push. The empty helper first resets every configured helper (manager,
  * keychain, store), so only the broker's own helper can answer; no extra header,
- * askpass or non-HTTP transport. One refspec, no `+`, no tag: a fast-forward of one branch
- * (`sha:refs/heads/<branch>`), or the deletion of one branch (`:refs/heads/<branch>`) bound by
- * `lease` (`refs/heads/<branch>:<sha>`). The lease makes git refuse unless the remote advertises
- * the branch at that sha, and the update git then sends names that value as the ref's old value,
- * which the server's ref transaction enforces: a branch moved after admission is never deleted.
+ * askpass or non-HTTP transport. One refspec, no `+`, no tag. The lease binds an update to
+ * the exact branch tip checked at admission (empty means absent). Git sends that expected
+ * old value in the update, and the server enforces it in the ref transaction. For branch.push,
+ * preflight independently proves fast-forward before granting the lease.
  */
 export function pushArgs(helper:string, url:string, refspec:string, lease?:string):string[] {
   return ['-c','credential.helper=','-c',`credential.helper=${helper}`,'-c','credential.useHttpPath=true','-c','http.extraHeader=','-c','core.askPass=',
@@ -163,13 +162,14 @@ function run(dir:string, args:string[], env:NodeJS.ProcessEnv):Promise<PushResul
  * fixed URL, with only the broker's credential helper and the constructed environment. The
  * operation's one credential grant exists only for the duration of the git child.
  */
-export async function brokerPush(c:Context, sha:string, refspec:string, lease?:string):Promise<PushResult> {
+export async function brokerPush(c:Context, sha:string, refspec:string, lease:string):Promise<PushResult> {
   /* c8 ignore next */ // Production default; tests push to a loopback remote.
   const url=c.deps.push?.url ?? `https://github.com/${c.repo.slug}.git`;
   /* c8 ignore next */ // Production default; tests inject a fake helper.
   const helper=helperCommand(process.execPath,c.deps.push?.helperScript ?? helperScript(c.runtime),c.request.operationId);
   /* c8 ignore next */ // Production defaults; tests inject the checkout and the broker root.
-  const root=c.deps.root ?? canonicalRoot(), repo=lease ? privateRepo(root,objectFormat(sha)) : cleanRepo(c.deps.cwd ?? process.cwd(),root,sha);
+  const root=c.deps.root ?? canonicalRoot(), cwd=c.deps.cwd ?? process.cwd();
+  const repo=c.request.operation==='branch.delete' ? privateRepo(root,objectFormat(sha)) : cleanRepo(cwd,root,sha);
   try {
     // No repository hook runs here: the clean repository has none and no hooksPath.
     // The grant's nonce exists only in this child's environment, never in argv or a file.
@@ -194,11 +194,14 @@ export const pushHandler: Handler = {
       // Bot authorship, workflows and fast-forward, enforced here independently of the runtime.
       /* c8 ignore next */ // Defensive: validatePolicy always sets authorEmails.
       checkRange(repo.git,repo.read,{sha,base,current,emails:c.identity.authorEmails ?? []});
+      // Only the initial invocation can mutate. Verification does not need a persisted lease.
+      c.pushLease=`refs/heads/${branch}:${current ?? ''}`;
     } finally { repo.dispose(); }
     return {branch,sha,admittedAt:c.now};
   },
   async mutate(c, receipt) {
-    if (!(await brokerPush(c,receipt.sha!,`${receipt.sha}:refs/heads/${receipt.branch}`)).ok) fail('outcome-unknown');
+    const lease=c.pushLease ?? fail('target-refused');
+    if (!(await brokerPush(c,receipt.sha!,`${receipt.sha}:refs/heads/${receipt.branch}`,lease)).ok) fail('outcome-unknown');
     return {};
   },
   known:receipt=>typeof receipt.branch==='string' && typeof receipt.sha==='string',

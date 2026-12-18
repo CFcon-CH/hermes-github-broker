@@ -48,12 +48,15 @@ export const answering = (password=TOKEN) => `for await (const c of process.stdi
  * One runtime's broker and loopback remote. `password` is what the helper answers, `helper` replaces
  * the helper's whole source; `lie` makes the readback see another commit.
  */
-export async function pushSetup(t:T, runtime:'claude'|'codex', options:{password?:string; lie?:boolean; helper?:string; format?:'sha1'|'sha256'}={}) {
+export async function pushSetup(t:T, runtime:'claude'|'codex', options:{password?:string; lie?:boolean; helper?:string; format?:'sha1'|'sha256'; beforeBaseRead?:(r:ReturnType<typeof repos>)=>void; beforeUpdate?:(r:ReturnType<typeof repos>)=>void}={}) {
   const r=repos(t,options.format), root=brokerRoot(t,runtime), sha=r.commit('src/one.txt',email(runtime==='claude'?0:1));
-  const api=fakeGithub(runtime,b=>options.lie && b==='feat/x' && r.remote(b) ? 'f'.repeat(sha.length) : r.remote(b));
+  const api=fakeGithub(runtime,b=>{
+    if (b==='main') options.beforeBaseRead?.(r);
+    return options.lie && b==='feat/x' && r.remote(b) ? 'f'.repeat(sha.length) : r.remote(b);
+  });
   const fake=path.join(r.base,'helper.mjs');
   fs.writeFileSync(fake,options.helper ?? answering(options.password));
-  const server=await gitServer(r.projects,TOKEN);t.after(()=>server.close());
+  const server=await gitServer(r.projects,TOKEN,{beforeUpdate:()=>options.beforeUpdate?.(r)});t.after(()=>server.close());
   const request={operationId:randomUUID(),repository:'example/project',operation:'branch.push',branch:'feat/x',sha};
   const push=(extra:Record<string,unknown>={})=>(runtime==='claude'?claude:codex)(JSON.stringify({...request,...extra}),{root,fetch:api.fetch,cwd:r.work,push:{url:server.url('example/project'),helperScript:fake}});
   return {r,root,sha,request,push,server};
