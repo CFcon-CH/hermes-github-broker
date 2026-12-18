@@ -32,6 +32,10 @@ flowchart LR
 `broker.mts` runs one flow for every operation: policy, admission, key,
 authentication with the exact permission set from `operations.mts`, then the
 operation's handler for preflight, mutation, known IDs, readback and public IDs.
+Private `pr.merge` adds `pull_requests: read` for admission and readback,
+including standalone `verify`. Private `branch.delete` adds it for admission
+only: standalone `verify` reads the branch ref. The separate Git credential
+helper remains Contents-write only. See the [endpoint audit](PERMISSIONS.md).
 `issues.mts`, `pulls.mts`, `ready.mts`, `merge.mts`, `branch-delete.mts`,
 `runs.mts` and `git-push.mts` are those handlers.
 `branch-delete.mts` reads the pull requests with the branch as head, those with it

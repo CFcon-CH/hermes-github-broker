@@ -4,7 +4,7 @@ Three local Node entrypoints share one implementation: `github-claude.mts` binds
 the `claude` identity, `github-codex.mts` the `codex` identity and `github-qwen.mts`
 the `qwen` identity. Three more, `github-claude-credential.mts`,
 `github-codex-credential.mts` and `github-qwen-credential.mts`, are the git
-credential helpers that only the broker's own `branch.push` starts. The broker is
+credential helpers that only the broker's own Git pushes start. The broker is
 disabled until an operator writes an enabled policy. Nothing here provisions an
 App, key, installation, repository policy or permission.
 
@@ -40,18 +40,26 @@ The binding does not authenticate arbitrary callers sharing the same OS account.
 | `branch.delete` | required branch, sha (the branch head) and prNumber (a closed pull request of this branch) |
 | `token.read` | none, and no repository: `{"operationId":…,"operation":"token.read"}` |
 
-Each operation authenticates with exactly one installation-token permission set,
-and a token that carries anything else besides `metadata: read` is refused:
+Each operation authenticates with an exact installation-token permission set,
+and a token that carries anything else besides `metadata: read` is refused.
+See the [endpoint permission audit](PERMISSIONS.md) for the REST, GraphQL and
+Git calls covered by each token:
 
 | Operation | Token permissions |
 | --- | --- |
 | `issue.*` | `issues: write` |
-| `branch.push`, `pr.merge`, `branch.delete` | `contents: write` |
-| `pr.create` | `pull_requests: write`, plus `contents: read` when the repository is opted in as private and `issues: write` when labels are given |
+| `branch.push` | `contents: write` |
+| `pr.merge` | `contents: write`, plus `pull_requests: read` for a private repository, including `verify` |
+| `branch.delete` | `contents: write`, plus `pull_requests: read` for admission on a private repository; standalone `verify` only reads the ref |
+| `pr.create` | `pull_requests: write`, plus `contents: read` for private creation (not standalone `verify`) and `issues: write` when labels are given |
 | `pr.update`, `pr.comment` | `pull_requests: write` |
 | `pr.ready` | `pull_requests: write`, `contents: write`, `actions: read`, `checks: read`, `statuses: read` |
 | `run.rerun`, `run.cancel` | `actions: write` |
 | `token.read` | `contents`, `issues`, `pull_requests`, `actions`, `checks`, `statuses`: all `read` |
+
+The separate Git credential helper token remains `contents: write` only for
+both push and deletion, including on private repositories. Public operation
+token requests are unchanged.
 
 There is no auto-merge, force-push, tag push or `workflows` permission, and the
 only branch deletion is `branch.delete` of a closed pull request's head branch.
@@ -257,8 +265,8 @@ answers `PUT /repos/{owner}/{repo}/pulls/{n}/merge` with `{sha, merge_method}`.
 The receipt is known before that PUT, so a lost answer is settled by `verify` or
 a retry with the same operationId, never by a second PUT. Readback requires
 `merged` true, `merged_by` this runtime's bot and the head still at the receipt
-SHA; it checks `merge_commit_sha` only when GitHub returns it, because the pull
-answer under a `contents: write` installation token can omit it. The result
+SHA; it checks `merge_commit_sha` only when GitHub returns it, because a public
+pull answer under a `contents: write` installation token can omit it. The result
 names `mergeSha` when the PUT answered.
 A PUT that GitHub refuses (405, 409, 422) ends as `outcome-unknown`, and `verify`
 or a retry then reports `verification-failed`; the receipt stays bound to that

@@ -40,16 +40,20 @@ export const HANDLERS: Record<Operation, Handler> = {
  * this set, and refuses a token that carries anything beyond it and metadata:read.
  * Labels on a new pull request are written through the issue labels of that PR.
  */
-export function permissionsFor(operation:Operation, labels:boolean, privateWrite=false):Permissions {
+export function permissionsFor(operation:Operation, labels:boolean, privateRepo=false, verify=false):Permissions {
   if (operation.startsWith('issue.')) return {issues:'write'};
-  if (operation==='branch.push'||operation==='pr.merge'||operation==='branch.delete') return {contents:'write'};
+  if (operation==='branch.push'||operation==='pr.merge'||operation==='branch.delete') {
+    // Merge also reads the PR during verification; deletion only reads PRs at admission.
+    if (privateRepo && (operation==='pr.merge' || operation==='branch.delete' && !verify)) return {contents:'write',pull_requests:'read'};
+    return {contents:'write'};
+  }
   // contents:write for pr.ready is a hypothesis, not documented by GitHub: see the README.
   if (operation==='pr.ready') return {pull_requests:'write',contents:'write',actions:'read',checks:'read',statuses:'read'};
   if (operation.startsWith('run.')) return {actions:'write'};
   const permissions:Permissions = {pull_requests:'write'};
   if (operation==='pr.create') {
     // GitHub checks visibility of both refs before creating a private pull request.
-    if (privateWrite) permissions.contents = 'read';
+    if (privateRepo && !verify) permissions.contents = 'read';
     if (labels) permissions.issues = 'write';
   }
   return permissions;
