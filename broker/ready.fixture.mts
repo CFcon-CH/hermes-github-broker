@@ -8,6 +8,7 @@ import path from 'node:path';
 import { mock } from 'node:test';
 import type { TestContext } from 'node:test';
 import type { Runtime } from './contract.mts';
+import { enforcePrivatePermissions } from './private-permissions.fixture.mts';
 
 const roots = new Set<string>();
 // Use real scratch files, with only the native Windows ACL inspection stubbed
@@ -29,7 +30,7 @@ export const REPO = {id:42,full_name:'demo/ready',private:false,node_id:'R_demo'
 export const HEAD = 'feature/ready';
 export const PERMS = {pull_requests:'write',contents:'write',actions:'read',checks:'read',statuses:'read'};
 const identity = (n:number) => ({appId:n,clientId:`app-${n}`,botId:n+10,botLogin:`ready-${n}[bot]`,installationId:n+20,keyRef:`key-${n}.pem`,
-  operations:['pr.ready','pr.update'],repositories:[{slug:REPO.full_name,id:REPO.id,ready:{workflowId:12}}]});
+  operations:['pr.ready','pr.update'],repositories:[{slug:REPO.full_name,id:REPO.id,ready:{workflowId:12},private:undefined as true|undefined}]});
 export const policy = () => ({version:2,enabled:true,runtimes:{codex:identity(1),claude:identity(2)}});
 export const pr = {number:7,id:74,node_id:'PR_demo',state:'open',merged:false,draft:true,
   base:{ref:'main',repo:REPO},head:{ref:HEAD,sha:SHA,repo:REPO}};
@@ -63,6 +64,7 @@ export function fixture(t:TestContext, runtime:Exclude<Runtime,'qwen'>='codex', 
   fs.writeFileSync(path.join(root,'policy.json'), JSON.stringify(configured), {mode:0o600});
 
   const r = policy().runtimes[runtime], prefix = `/repos/${REPO.full_name}`;
+  const privateRepo = configured.runtimes[runtime].repositories[0]?.private === true;
   const initial = {...pr,head:{...pr.head,sha}}, graph = {...gqlPull,headRefOid:sha};
   const workflow = {...run,head_sha:sha,pull_requests:[{...association,head:{...association.head,sha}}]};
   const state = {
@@ -90,10 +92,10 @@ export function fixture(t:TestContext, runtime:Exclude<Runtime,'qwen'>='codex', 
     if (endpoint === `${prefix}/installation`) return json({id:r.installationId,app_id:r.appId,suspended_at:null,permissions:PERMS});
     if (endpoint === `/app/installations/${r.installationId}/access_tokens`) {
       state.tokenRequest = JSON.parse(String(init?.body));
-      return json({token:'synthetic-token',permissions:state.tokenRequest?.permissions,expires_at:'2030-01-01T00:00:00Z'});
+      return json({token:`synthetic-token-${state.auths}`,permissions:state.tokenRequest?.permissions,expires_at:'2030-01-01T00:00:00Z'});
     }
     if (endpoint === `/users/${encodeURIComponent(r.botLogin)}`) return json({id:r.botId,login:r.botLogin,type:'Bot'});
-    if (endpoint === prefix) return json(REPO);
+    if (endpoint === prefix) return json({...REPO,private:privateRepo});
     if (endpoint === `${prefix}/pulls/7`) {
       assert.equal(init?.method,'GET');
       state.pulls++;
@@ -149,7 +151,8 @@ export function fixture(t:TestContext, runtime:Exclude<Runtime,'qwen'>='codex', 
     }
     assert.fail(`Unexpected provider request: ${init?.method} ${endpoint}`);
   };
-  const send = (value:unknown={...request,sha}, selected=runtime) => execute(selected,JSON.stringify(value),{root,fetch:fetcher,now:()=>1700000000000});
+  const guarded = enforcePrivatePermissions(fetcher,REPO.full_name,()=>privateRepo);
+  const send = (value:unknown={...request,sha}, selected=runtime) => execute(selected,JSON.stringify(value),{root,fetch:guarded,now:()=>1700000000000});
   const receiptDir = path.join(root,'receipts');
   const receiptPaths = () => fs.readdirSync(receiptDir).filter(name=>name.endsWith('.json')).map(name=>path.join(receiptDir,name));
   const receipts = () => receiptPaths().map(file=>JSON.parse(fs.readFileSync(file,'utf8')));

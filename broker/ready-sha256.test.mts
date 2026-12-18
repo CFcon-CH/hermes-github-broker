@@ -1,9 +1,24 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fixture, gqlPull, pr } from './ready.fixture.mts';
+import { fixture, gqlPull, PERMS, policy, pr } from './ready.fixture.mts';
 import { transport } from './transport.mts';
 
 const sha = 'a'.repeat(64);
+
+test('private pr.ready verifies with its existing REST and GraphQL scopes', async t => {
+  const configured = policy();
+  configured.runtimes.codex.repositories[0].private = true;
+  const s = fixture(t,'codex',configured,sha);
+  const result = await s.send();
+  assert.equal(result.status,'verified',JSON.stringify(result));
+  assert.deepEqual(s.state.tokenRequest?.permissions,PERMS);
+  assert.equal(s.state.actions,1);
+  assert.equal(s.state.reads,2);
+  assert.equal(s.state.writes,1);
+  assert.equal((await s.verify()).status,'verified');
+  assert.deepEqual(s.state.tokenRequest?.permissions,PERMS);
+  assert.equal(s.state.writes,1);
+});
 
 test('pr.ready binds the SHA-256 head across REST, workflow and GraphQL reads', async t => {
   const s = fixture(t, 'codex', undefined, sha);
