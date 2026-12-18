@@ -1,6 +1,6 @@
 export type Runtime = 'claude' | 'codex' | 'qwen';
 export const ISSUE_OPERATIONS = ['issue.create','issue.comment','issue.update'] as const;
-export const GITHUB_OPERATIONS = ['branch.push','pr.create','pr.update','pr.comment','run.rerun','run.cancel','pr.merge','branch.delete','pr.ready'] as const;
+export const GITHUB_OPERATIONS = ['branch.push','pr.create','pr.update','pr.comment','run.rerun','run.cancel','pr.merge','branch.delete','pr.ready','tag.create'] as const;
 export type IssueOperation = typeof ISSUE_OPERATIONS[number];
 export type Operation = IssueOperation | typeof GITHUB_OPERATIONS[number];
 /** Opt-in operations that write nothing: `token.read` mints a read-only token for every policy repository. */
@@ -9,7 +9,7 @@ export type PolicyOperation = Operation | typeof READ_OPERATIONS[number];
 /** A `token.read` request: no repository, it covers every repository of the runtime's policy. */
 export type ReadRequest = { operationId: string; operation: typeof READ_OPERATIONS[number] };
 export type Request = { operationId: string; repository: string; operation: Operation | 'verify' | 'identity'; issueNumber?: number; title?: string; body?: string; labels?: string[]; state?: 'open' | 'closed'; stateReason?: 'completed' | 'not_planned' | 'reopened';
-  branch?: string; sha?: string; head?: string; base?: string; draft?: boolean; prNumber?: number; runId?: number; failedOnly?: boolean };
+  branch?: string; tag?: string; sha?: string; head?: string; base?: string; draft?: boolean; prNumber?: number; runId?: number; failedOnly?: boolean };
 // The fixed codes a receipt can carry. The plugin checks receipts against broker/receipt-codes.json,
 // which contract.test.mts holds equal to these lists (errors, reasons, details, causes beyond those, results).
 export const ERROR_CODES = ['invalid-request','label-required','policy-disabled','policy-invalid','key-access-denied','auth-refused','target-refused','transport-failed','verification-failed','operation-conflict','operation-busy','receipt-invalid','receipt-full','outcome-unknown','git-unavailable','provider-refused'] as const;
@@ -74,14 +74,20 @@ function validLabels(value: unknown): boolean {
   return Array.isArray(value) && value.length >= 1 && value.length <= 20 && new Set(value).size === value.length
     && value.every(l => typeof l === 'string' && l.length > 0 && l.length <= 50 && l === l.trim() && !l.includes(','));
 }
+const CORE_NUMBER = '(?:0|[1-9][0-9]*)';
+const PRERELEASE_ID = `(?:${CORE_NUMBER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)`;
+const RELEASE_TAG = new RegExp(`^v${CORE_NUMBER}\\.${CORE_NUMBER}\\.${CORE_NUMBER}(?:-${PRERELEASE_ID}(?:\\.${PRERELEASE_ID})*)?(?![\\s\\S])`);
+export function releaseTag(value:unknown):value is string {
+  return typeof value === 'string' && value.length <= 200 && RELEASE_TAG.test(value);
+}
 const FIELDS: Record<string, string[]> = {
   'issue.create':['title','body','labels'], 'issue.comment':['issueNumber','body'], 'issue.update':['issueNumber','title','body','state','stateReason'], verify:[], identity:[],
   'branch.push':['branch','sha'], 'pr.create':['head','base','title','body','draft','labels'], 'pr.update':['prNumber','title','body','state','base'], 'pr.comment':['prNumber','body'],
-  'run.rerun':['runId','failedOnly'], 'run.cancel':['runId'], 'pr.merge':['prNumber','sha'], 'branch.delete':['branch','sha','prNumber'], 'pr.ready':['prNumber','sha'],
+  'run.rerun':['runId','failedOnly'], 'run.cancel':['runId'], 'pr.merge':['prNumber','sha'], 'branch.delete':['branch','sha','prNumber'], 'pr.ready':['prNumber','sha'], 'tag.create':['tag','sha'],
 };
 const REQUIRED: Record<string, string[]> = {
   'issue.create':['title'], 'issue.comment':['issueNumber','body'], 'issue.update':['issueNumber'], 'branch.push':['branch','sha'], 'pr.create':['head','base','title'],
-  'pr.update':['prNumber'], 'pr.comment':['prNumber','body'], 'run.rerun':['runId'], 'run.cancel':['runId'], 'pr.merge':['prNumber','sha'], 'branch.delete':['branch','sha','prNumber'], 'pr.ready':['prNumber','sha'],
+  'pr.update':['prNumber'], 'pr.comment':['prNumber','body'], 'run.rerun':['runId'], 'run.cancel':['runId'], 'pr.merge':['prNumber','sha'], 'branch.delete':['branch','sha','prNumber'], 'pr.ready':['prNumber','sha'], 'tag.create':['tag','sha'],
 };
 function parseObject(text: string): Record<string, unknown> {
   if (Buffer.byteLength(text) > 65536) fail('invalid-request');
@@ -106,6 +112,7 @@ function checkRequest(x: Record<string, unknown>): Request {
   if ((REQUIRED[x.operation] ?? []).some(k => x[k] === undefined)) fail('invalid-request');
   if (['issueNumber','prNumber','runId'].some(k => x[k] !== undefined && !positive(x[k]))) fail('invalid-request');
   if (['branch','head','base'].some(k => x[k] !== undefined && !refName(x[k])) || x.sha !== undefined && !matches(x.sha, SHA)) fail('invalid-request');
+  if (x.operation === 'tag.create' && !releaseTag(x.tag)) fail('invalid-request');
   if (['draft','failedOnly'].some(k => x[k] !== undefined && typeof x[k] !== 'boolean')) fail('invalid-request');
   if (x.title !== undefined && (typeof x.title !== 'string' || !x.title.trim() || [...x.title].length > 256)) fail('invalid-request');
   if (x.body !== undefined && (typeof x.body !== 'string' || Buffer.byteLength(x.body) > 32768)) fail('invalid-request');

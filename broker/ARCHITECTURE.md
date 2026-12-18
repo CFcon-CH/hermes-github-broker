@@ -19,7 +19,7 @@ flowchart LR
   route -->|mutation| target[Repository visibility and target preflight]
   route -->|verify| readback
   target --> intent[Durable write-ahead receipt]
-  intent --> write[One fixed issue, pull request, Ready, merge, branch delete or run operation]
+  intent --> write[One fixed issue, pull request, Ready, merge, branch delete, tag create or run operation]
   intent -->|branch.push| push[Fixed git push from a clean repository under the broker root, constructed environment, nonce in the git child only]
   push --> helper[Runtime credential helper: pending locked receipt under 120 s, one grant redeemed by the nonce]
   helper --> ctoken[Contents-write token to git's pipe only]
@@ -37,7 +37,13 @@ including standalone `verify`. Private `branch.delete` adds it for admission
 only: standalone `verify` reads the branch ref. The separate Git credential
 helper remains Contents-write only. See the [endpoint audit](PERMISSIONS.md).
 `issues.mts`, `pulls.mts`, `ready.mts`, `merge.mts`, `branch-delete.mts`,
-`runs.mts` and `git-push.mts` are those handlers.
+`runs.mts`, `git-push.mts` and `tag-create.mts` are those handlers.
+`tag-create.mts` uses a fixed comparison between two full object IDs: the
+observed default-branch tip and the requested commit. Readback of the tag is
+independent of the create response. A `tag` receipt stores the exact name and
+commit before the one create call, so even pending state can be checked with a
+Contents-read token through `verify`. There is no Git transport, tag updater or
+tag deletion route. The write token contains Contents write, never Workflows.
 `branch-delete.mts` reads the pull requests with the branch as head, those with it
 as base, the active rules, the saved `refs/pull/<n>/head` and, last, the branch;
 each refusal is `target-refused` with a fixed reason from `RefusalReason` in

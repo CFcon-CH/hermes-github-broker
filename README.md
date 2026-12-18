@@ -12,14 +12,21 @@ Give a Hermes profile a GitHub App identity instead of using the operator's GitH
 | Check a previously attempted write by operation ID | `github_verify` |
 | Create, comment on, or update an issue | `github_issue_create`, `github_issue_comment`, `github_issue_update` |
 | Push a branch or remove the head branch of a closed PR | `github_branch_push`, `github_branch_delete` |
+| Create a release tag at a commit on the default branch | `github_tag_create` |
 | Create, update, comment on, mark ready, or merge a pull request | `github_pr_create`, `github_pr_update`, `github_pr_comment`, `github_pr_ready`, `github_pr_merge` |
 | Rerun or cancel a GitHub Actions run | `github_run_rerun`, `github_run_cancel` |
 
-Every tool takes an `owner/name` repository slug. Targets must be allowlisted repositories on `github.com`: public by default, or private with `"private": true` in the policy entry. A visibility mismatch in either direction is refused, and internal repositories are unsupported. There is no GitHub Enterprise support, force-pushing updates, tag pushing, workflow-file pushing, or auto-merge. Ready and merge are separately enabled for each repository. A pending or unknown result is not an invitation to repeat a write: the plugin generates a fresh `operationId` for each write call. Keep the original ID and call `github_verify` instead. See the [broker reference](broker/README.md) for operation fields, preconditions, errors and receipt semantics.
+Every tool takes an `owner/name` repository slug. Targets must be allowlisted repositories on `github.com`: public by default, or private with `"private": true` in the policy entry. A visibility mismatch in either direction is refused, and internal repositories are unsupported. There is no GitHub Enterprise support, force-pushing, Git tag push, workflow-file pushing, or auto-merge. Ready, merge and release-tag creation are separately enabled for each repository. A pending or unknown result is not an invitation to repeat a write: the plugin generates a fresh `operationId` for each write call. Keep the original ID and call `github_verify` instead. See the [broker reference](broker/README.md) for operation fields, preconditions, errors and receipt semantics.
 
 Tools that ask for a commit ID accept full SHA-1 (40 lowercase hex characters)
 or SHA-256 (64 lowercase hex characters) IDs. A branch push needs a checkout in
 the same object format as the remote.
+
+`github_tag_create` requires `tag.create` in the runtime's operations and
+`"tag":{"pattern":"semver"}` on that repository. It creates only a lightweight
+tag, never moves or deletes one, and does not use a checkout. A matching tag can
+start a release workflow, so confirm the exact version and commit before calling.
+See [release-tag creation](broker/README.md#release-tag-creation).
 
 ## Privacy and data flow
 

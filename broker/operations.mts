@@ -11,10 +11,11 @@ import { runHandler } from './runs.mts';
 import { mergeHandler } from './merge.mts';
 import { branchDeleteHandler } from './branch-delete.mts';
 import { readyHandler } from './ready.mts';
+import { tagHandler } from './tag-create.mts';
 export type Dependencies = {root?:string; fetch?:typeof fetch; now?:()=>number; cwd?:string; push?:{url?:string; helperScript?:string; git?:(dir:string, args:string[], env:NodeJS.ProcessEnv)=>Promise<{ok:boolean; out:string}>}; env?:NodeJS.ProcessEnv};
 /** Everything one operation needs after policy, admission and authentication; `permit` creates the operation's one credential grant (see ReceiptStore.permit) and returns its nonce and remover. */
-export type Context = {http:Http; token:string; target:Record<string,unknown>; request:Request; identity:Identity; repo:Identity['repositories'][number]; runtime:Runtime; now:number; deps:Dependencies; permit:()=>{nonce:string; revoke:()=>void}; pushLease?:string};
-export type Kind = 'issue'|'push'|'pull'|'run'|'branch';
+export type Context = {http:Http; token:string; target:Record<string,unknown>; request:Request; identity:Identity; repo:Identity['repositories'][number]; runtime:Runtime; now:number; deps:Dependencies; permit:()=>{nonce:string; revoke:()=>void}; pushLease?:string; tagPresent?:boolean};
+export type Kind = 'issue'|'push'|'pull'|'run'|'branch'|'tag';
 export type Handler = {
   kind:Kind;
   /** Values whose hashes the receipt keeps for the exact readback. */
@@ -34,6 +35,7 @@ export const HANDLERS: Record<Operation, Handler> = {
   'issue.create':issueHandler, 'issue.comment':issueHandler, 'issue.update':issueHandler,
   'branch.push':pushHandler, 'pr.create':pullHandler, 'pr.update':pullHandler, 'pr.comment':pullHandler,
   'run.rerun':runHandler, 'run.cancel':runHandler, 'pr.merge':mergeHandler, 'branch.delete':branchDeleteHandler, 'pr.ready':readyHandler,
+  'tag.create':tagHandler,
 };
 /**
  * The exact installation-token permissions per operation. Authentication requests
@@ -41,6 +43,7 @@ export const HANDLERS: Record<Operation, Handler> = {
  * Labels on a new pull request are written through the issue labels of that PR.
  */
 export function permissionsFor(operation:Operation, labels:boolean, privateRepo=false, verify=false):Permissions {
+  if (operation==='tag.create') return {contents:verify?'read':'write'};
   if (operation.startsWith('issue.')) return {issues:'write'};
   if (operation==='branch.push'||operation==='pr.merge'||operation==='branch.delete') {
     // Merge also reads the PR during verification; deletion only reads PRs at admission.

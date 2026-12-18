@@ -21,6 +21,14 @@ BRANCH = {
 # is the looser bound here; the runner enforces the byte limit before the broker starts.
 MAX_BODY_BYTES = 32768
 TEXT = {'type': 'string', 'maxLength': MAX_BODY_BYTES, 'description': 'Markdown body, at most 32 KiB of UTF-8.'}
+CORE_NUMBER = r'(?:0|[1-9][0-9]*)'
+PRERELEASE_ID = rf'(?:{CORE_NUMBER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+TAG = {
+    'type': 'string',
+    'maxLength': 200,
+    'pattern': rf'^v{CORE_NUMBER}\.{CORE_NUMBER}\.{CORE_NUMBER}(?:-{PRERELEASE_ID}(?:\.{PRERELEASE_ID})*)?(?![\s\S])',
+    'description': 'Release tag: vMAJOR.MINOR.PATCH with optional SemVer pre-release and no build metadata.',
+}
 
 FIELDS = {
     'title': {'type': 'string', 'minLength': 1, 'maxLength': 256, 'description': 'Title, at most 256 characters.'},
@@ -39,6 +47,7 @@ FIELDS = {
     'state': {'type': 'string', 'enum': ['open', 'closed']},
     'stateReason': {'type': 'string', 'enum': ['completed', 'not_planned', 'reopened']},
     'branch': BRANCH,
+    'tag': TAG,
     'head': {**BRANCH, 'description': 'Head branch of the pull request, in the same repository.'},
     'base': {**BRANCH, 'description': 'Base branch of the pull request.'},
     'sha': {**SHA, 'description': 'Full Git commit ID: 40 (SHA-1) or 64 (SHA-256) lowercase hex characters.'},
@@ -84,6 +93,9 @@ TOOLS = {
     'github_run_cancel': ('run.cancel', ('runId',), (), 'Cancel a workflow run that is still running.'),
     'github_branch_delete': ('branch.delete', ('branch', 'sha', 'prNumber'), (),
                              'Delete the head branch of a closed pull request, at its current head SHA.'),
+    'github_tag_create': ('tag.create', ('tag', 'sha'), (),
+                          'Create a lightweight release tag at a commit reachable from the default branch. '
+                          'Requires explicit policy opt-in and can trigger a release workflow.'),
 }
 
 INTRO = 'GitHub App broker: acts as this profile\'s bot on one allowlisted repository. '

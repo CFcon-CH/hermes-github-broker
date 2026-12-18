@@ -10,7 +10,7 @@ from plugin.schemas import FIELDS, MAX_BODY_BYTES, REPOSITORY, TOOLS, schema
 
 OPERATIONS = {
     'identity', 'verify', 'issue.create', 'issue.comment', 'issue.update', 'branch.push', 'pr.create', 'pr.update',
-    'pr.comment', 'pr.ready', 'pr.merge', 'run.rerun', 'run.cancel', 'branch.delete',
+    'pr.comment', 'pr.ready', 'pr.merge', 'run.rerun', 'run.cancel', 'branch.delete', 'tag.create',
 }
 
 

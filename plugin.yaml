@@ -23,6 +23,7 @@ provides_tools:
   - github_run_rerun
   - github_run_cancel
   - github_branch_delete
+  - github_tag_create
 config_schema:
   identity:
     type: str
