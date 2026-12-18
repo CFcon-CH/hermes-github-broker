@@ -8,7 +8,7 @@ credential helpers that only the broker's own `branch.push` starts. The broker i
 disabled until an operator writes an enabled policy. Nothing here provisions an
 App, key, installation, repository policy or permission.
 
-The broker supports public github.com repositories only. It accepts one JSON
+The broker supports public and explicitly opted-in private repositories on github.com. It accepts one JSON
 object on stdin and prints one bounded JSON receipt. There are no CLI flags,
 request paths, runtime selectors, arbitrary URLs, personal tokens, `gh`, or OAuth
 fallbacks. Ambient GitHub credential variables are ignored.
@@ -68,8 +68,8 @@ below) confirms or refutes it. The App and its installation must grant
 State is `open` or `closed`; stateReason is `completed`, `not_planned`, or
 `reopened`. Requests are at most 64 KiB, titles 256 codepoints, and bodies 32 KiB.
 Labels are 1 to 20 unique, trimmed names of at most 50 characters without a comma.
-Unknown fields, private repositories, pull requests, unknown targets and identity
-or scope mismatches fail closed. The provider's original issue author is never
+Unknown fields, repository visibility mismatches, pull requests, unknown targets
+and identity or scope mismatches fail closed. The provider's original issue author is never
 reported as the updater. Update attribution means authenticated installation
 context plus exact field readback, not independent actor evidence in `issue.user`.
 
@@ -85,12 +85,12 @@ requires `token.read` in the runtime's policy `operations` (version 2; else
 (`GET /app`) and its installation (`GET /app/installations/<id>`, not suspended,
 granting every read permission), and mints one installation token with
 `repository_ids` set to every repository ID of the runtime's policy (each once) and
-the read permissions above. A policy that names one repository ID under two slugs, or
-one slug under two IDs, is `policy-invalid` before any request. It refuses (`auth-refused`) a token that does not name
+the read permissions above. Conflicting IDs, slugs, or privacy settings for the
+same repository are `policy-invalid` before any request. It refuses (`auth-refused`) a token that does not name
 its permissions, names any other permission or level besides `metadata: read`, is
 not `repository_selection: selected`, or does not list exactly the policy's
-repositories (each policy ID exactly once, under exactly its policy slug, `private:
-false` and, when GitHub reports a `visibility`, `public`; no other entry); and one
+repositories (each policy ID exactly once, under exactly its policy slug, with
+matching privacy and visibility as described below; no other entry); and one
 valid for 15 s or less. GitHub refusing a request (HTTP 401, 403, 404, any other
 4xx but 429, a redirect or a malformed answer) is `provider-refused`; only a
 network failure, a timeout, HTTP 429 or 5xx is `transport-failed`. It
@@ -330,9 +330,19 @@ before any key read or provider call.
 Policy schema version 1 contains `enabled`, `runtimes.claude`, `runtimes.codex` and/or
 `runtimes.qwen`. Each runtime names appId, clientId, botId, botLogin,
 installationId, keyRef (a flat `.pem` reference), allowed operations and
-repositories (`slug`, numeric `id`, optional `moduleLabels`, in version 2 optional
+repositories (`slug`, numeric `id`, optional `private` and `moduleLabels`, in version 2 optional
 `merge` and `ready`). Configuration is maintained outside source
 control by an authorized operator. No request field grants publication authority.
+
+For a private repository, use an entry such as
+`{"slug":"example/private-project","id":123,"private":true}` in either policy
+version. Omit `private` for a public repository; `false` and any other value
+are invalid. A mutation's token repository list, when present, must report the
+matching `private` flag. The authenticated target read and the required
+`token.read` list must also match `visibility` when GitHub reports it: `public`
+without the opt-in, `private` with it. A mismatch in either direction fails
+closed, and `internal` is not supported. The opt-in does not enable additional
+operations or change App permissions.
 
 A repository entry with `moduleLabels` (1 to 100 names) refuses an `issue.create` with
 `label-required`, before any provider call, unless a request label is in that list; a

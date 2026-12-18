@@ -5,7 +5,7 @@ repo: https://github.com/CFcon-CH/hermes-github-broker
 sha: "<release-commit-sha>"
 subdir: ""
 title: GitHub App Broker
-description: Use a configured GitHub App bot for policy-scoped writes to public GitHub repositories, with readback receipts and optional read-only GitHub CLI access in supported Hermes sessions.
+description: Use a configured GitHub App bot for policy-scoped writes to public and explicitly opted-in private GitHub repositories, with readback receipts and optional read-only GitHub CLI access in supported Hermes sessions.
 maintainer: CFcon-CH
 tier: community
 category: tools
@@ -17,7 +17,7 @@ screenshots: []
 readme: true
 platforms: [linux, windows]
 known_issues:
-  - "Public github.com repositories only. The broker is not a security boundary between processes running as the same OS user."
+  - "github.com only; private repositories require explicit policy opt-in, and internal visibility is unsupported. The broker is not a security boundary between processes running as the same OS user."
   - "The optional App login for gh applies only to supported local Hermes session subprocesses on github.com, not to Hermes' Kanban PR acceptance gate or other GitHub hosts."
 capabilities:
   provides_tools:

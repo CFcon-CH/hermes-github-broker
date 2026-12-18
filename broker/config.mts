@@ -7,7 +7,8 @@ import { readProtected } from './key-access.mts';
 /** A repository's opt-in to pr.merge: the one merge method the broker sends. */
 const MERGE_METHODS = ['rebase','squash','merge'] as const;
 export type MergePolicy = {method:typeof MERGE_METHODS[number]};
-export type Identity = { appId:number; clientId:string; botId:number; botLogin:string; installationId:number; keyRef:string; operations:PolicyOperation[]; repositories:{slug:string; id:number; moduleLabels?:string[]; merge?:MergePolicy; ready?:{workflowId:number}}[];
+export type RepositoryPolicy = {slug:string; id:number; private?:true; moduleLabels?:string[]; merge?:MergePolicy; ready?:{workflowId:number}};
+export type Identity = { appId:number; clientId:string; botId:number; botLogin:string; installationId:number; keyRef:string; operations:PolicyOperation[]; repositories:RepositoryPolicy[];
   allowedAuthorBotIds?:number[]; authorEmails?:string[] };
 export function canonicalRoot(): string {
   try { return path.join(os.userInfo().homedir, '.hermes', 'github-broker'); }
@@ -45,7 +46,8 @@ export function validatePolicy(value: unknown, runtime: Runtime, request: Reques
       if (![i.appId,i.botId,i.installationId].every(positive) || typeof i.clientId !== 'string' || !/^[A-Za-z0-9_.-]{1,100}$/.test(i.clientId) || typeof i.botLogin !== 'string' || !/^[A-Za-z0-9_-]{1,100}\[bot\]$/.test(i.botLogin) || typeof i.keyRef !== 'string' || !/^[A-Za-z0-9_-]{1,80}\.pem$/.test(i.keyRef)) fail('policy-invalid');
       if (!Array.isArray(i.operations) || !i.operations.length || i.operations.some(o => !admitted.includes(o))) fail('policy-invalid');
       if (!Array.isArray(i.repositories) || !i.repositories.length || i.repositories.length > 100) fail('policy-invalid');
-      for (const r of i.repositories) { const repo = object(r); exact(repo,['slug','id','moduleLabels',...(v2?['merge','ready']:[])]);
+      for (const r of i.repositories) { const repo = object(r); exact(repo,['slug','id','private','moduleLabels',...(v2?['merge','ready']:[])]);
+        if ('private' in repo && repo.private !== true) fail('policy-invalid');
         if (!slug(repo.slug) || !positive(repo.id) || repo.moduleLabels !== undefined && !validModuleLabels(repo.moduleLabels) || repo.merge !== undefined && !validMerge(repo.merge)
           || repo.ready !== undefined && !validReady(repo.ready)) fail('policy-invalid'); }
     }

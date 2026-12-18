@@ -45,7 +45,7 @@ const happyAuth = (overrides:Record<string,Answer>={}) => fakeHttp({
   '/repos/example/project':{id:4,full_name:'example/project',private:false},
   ...overrides,
 });
-const authenticate = (http:ReturnType<typeof fakeHttp>) => authenticateRepository(http,Buffer.from(rsa),identity,repo,Date.now(),{issues:'write'});
+const authenticate = (http:ReturnType<typeof fakeHttp>, entry:typeof repo & {private?:true}=repo) => authenticateRepository(http,Buffer.from(rsa),identity,entry,Date.now(),{issues:'write'});
 
 test('jwt refuses a non-RSA, a short RSA and an unreadable key',()=>{
   const ec = generateKeyPairSync('ec',{namedCurve:'P-256'}).privateKey.export({type:'pkcs8',format:'pem'});
@@ -62,6 +62,29 @@ test('authentication refuses a broad token, a wrong repository list, a failed bo
   for (const target of [{id:4,full_name:'example/project',private:true},{id:4,full_name:'example/project',private:false,visibility:'internal'}])
     await assert.rejects(authenticate(happyAuth({'/repos/example/project':target})),{message:'target-refused'});
 });
+
+for (const entry of [repo,{...repo,private:true as const}]) {
+  const expected = 'private' in entry, visibility = expected ? 'private' : 'public';
+  const target = {id:repo.id,full_name:repo.slug,private:expected,visibility};
+  const mint = '/app/installations/3/access_tokens', endpoint = '/repos/example/project';
+  const answers = (listed:{private:boolean}, readback:Answer) => happyAuth({
+    [mint]:{token:'synthetic',expires_at:new Date(Date.now()+3600_000).toISOString(),repositories:[{id:repo.id,full_name:repo.slug,...listed}]},
+    [endpoint]:readback,
+  });
+  test(`${visibility} policy checks a repository named in the minted token`,async()=>{
+    assert.equal((await authenticate(answers({private:expected},target),entry)).token,'synthetic');
+    await assert.rejects(authenticate(answers({private:!expected},target),entry),{message:'auth-refused'});
+  });
+  test(`${visibility} policy checks private and visibility on the target readback`,async()=>{
+    for (const reported of [visibility,undefined]) {
+      const readback = {...target,visibility:reported};
+      assert.deepEqual((await authenticate(answers({private:expected},readback),entry)).target,readback);
+    }
+    for (const readback of [{...target,private:!expected},{...target,visibility:expected?'public':'private'},{...target,visibility:'internal'}]) {
+      await assert.rejects(authenticate(answers({private:expected},readback),entry),{message:'target-refused'});
+    }
+  });
+}
 
 test('parseRequest refuses oversized, malformed, unknown and empty update requests',()=>{
   const base = {operationId:randomUUID(),repository:'example/project'};

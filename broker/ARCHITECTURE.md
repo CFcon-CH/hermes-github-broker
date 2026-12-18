@@ -16,7 +16,7 @@ flowchart LR
   key --> auth[RS256 JWT and App/installation identity]
   auth --> token[One repository token with the operation's exact permissions, in memory]
   token --> route{Operation}
-  route -->|mutation| target[Public repository and target preflight]
+  route -->|mutation| target[Repository visibility and target preflight]
   route -->|verify| readback
   target --> intent[Durable write-ahead receipt]
   intent --> write[One fixed issue, pull request, Ready, merge, branch delete or run operation]
@@ -137,8 +137,12 @@ The clean repository lives under the broker's private root; on Windows it is saf
 by inheriting the checked root's ACL, not by its own check.
 
 Configuration is trusted operator input, not authority supplied by the caller.
-Private repository content is never an admitted target. The runtime binding
-selects configured identities but cannot defend against arbitrary code executed
+An entry without `private` requires `private: false` from GitHub; an entry with
+the literal `"private": true` requires `private: true`. This applies to a
+mutation's token list if present, its authenticated target read, and the required
+`token.read` list. The target read and `token.read` list also require matching
+`public` or `private` visibility when GitHub reports it; `internal` fails closed.
+The runtime binding selects configured identities but cannot defend against arbitrary code executed
 as the same OS account. Update author fields describe the original author, so
 update attribution reports only the authenticated installation context.
 
