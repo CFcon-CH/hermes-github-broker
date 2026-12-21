@@ -404,10 +404,17 @@ Claude). Its latest run must record structured metadata, for example:
 
 Only the newest run by that reviewer for the exact target that records a
 `review_outcome` decides. Any verdict other than exactly `"approved"` there is a
-board veto: the merge is refused even with a current GitHub approval. An
-unavailable board, no such run, or a newest approval that does not qualify
-cannot authorize a merge; the GitHub review route still applies. Board
-provisioning and actual GitHub review submission are outside this broker change.
+board veto: the merge is refused even with a current GitHub approval, and before
+the GitHub reviews are read. A newest approval that does not qualify (not the
+latest run on its card, unfinished or failed, or on a card that is not a done,
+linked review of the expected builder) is a veto as well; neither an older
+approval nor a GitHub approval stands in for it. Once opted in, the board fails
+closed: a missing board file, a path that is not a regular file or has more than
+one hard link, and any error opening, querying or parsing the board (including
+malformed run metadata anywhere on it) refuse the merge. Only a successful query
+without any such run is no board evidence, and only then, or without the opt-in,
+does the GitHub review route decide. Board provisioning and actual GitHub review
+submission are outside this broker change.
 
 To enable `pr.ready`, list it in the selected runtime's operations and add
 `"ready": {"workflowId": 123}` to its repository entry. Use the positive numeric
