@@ -71,7 +71,7 @@ test('Claude refuses a red exact-head check before sending a merge or writing a 
 });
 const withKanban = (p:Record<string,any>) => { p.runtimes.claude.repositories[0].merge = {method:'rebase',kanban:true}; };
 const verdict = (review_outcome?:string, sha=HEAD) => JSON.stringify({review_outcome,mergeReview:{repository,prNumber:80,sha}});
-type Run = readonly [id:number, card:string, metadata:string|null];
+type Run = readonly [id:number, card:string, metadata:string|null, extra?:{linked?:boolean,profile?:string}];
 function kanbanBoard(root:string, {linked=true,reviewStatus='done',profile='codex-engineering-qa',head=HEAD,runStatus='done',outcome='completed',
   metadata=verdict('approved',head),runs=[] as readonly Run[]}={}) {
   const file=path.resolve(root,'..','kanban.db');
@@ -86,10 +86,10 @@ function kanbanBoard(root:string, {linked=true,reviewStatus='done',profile='code
   card.run('review',reviewStatus,profile);
   if (linked) link.run('builder','review');
   run.run(1,'review',runStatus,outcome,profile,metadata);
-  // Further finished runs by the configured reviewer, each on a linked done review card.
-  for (const [id,task,data] of runs) {
-    if (card.run(task,'done','codex-engineering-qa').changes) link.run('builder',task);
-    run.run(id,task,'done','completed','codex-engineering-qa',data);
+  // Further finished runs on done review cards, by default by the configured reviewer on a linked card.
+  for (const [id,task,data,{linked=true,profile='codex-engineering-qa'}={}] of runs) {
+    if (card.run(task,'done',profile).changes && linked) link.run('builder',task);
+    run.run(id,task,'done','completed',profile,data);
   }
   return db;
 }
@@ -203,7 +203,7 @@ test('a missing, unrelated, stale, unfinished or self-reviewed Kanban card is no
     await noMerge(linked,'board path has multiple hardlinks');
   } finally { db.close(); }
 });
-test('the newest Kanban review run for the exact target decides across cards and supersedes older verdicts',async t=>{
+test('the newest decisive Kanban review run for the exact target decides across cards; non-decisive rows are ignored',async t=>{
   const cases:readonly [string,Record<string,unknown>,boolean][]=[
     ['newer changes_requested on a second card',{runs:[[2,'review2',verdict('changes_requested')]]},false],
     ['newer changes_requested on the same card',{runs:[[2,'review',verdict('changes_requested')]]},false],
@@ -216,6 +216,14 @@ test('the newest Kanban review run for the exact target decides across cards and
     ['missing metadata',{metadata:null},false],
     ['newer approval after a rejection on a second card',{metadata:verdict('changes_requested'),runs:[[2,'review2',verdict('approved')]]},true],
     ['newer changes_requested for another head on a second card',{runs:[[2,'review2',verdict('changes_requested','d'.repeat(40))]]},true],
+    ['newer changes_requested on an unlinked second card',{runs:[[2,'review2',verdict('changes_requested'),{linked:false}]]},true],
+    ['newer changes_requested by another reviewer on a second card',{runs:[[2,'review2',verdict('changes_requested'),{profile:'claude-engineering'}]]},true],
+    ['newer run without a verdict on a second card',{runs:[[2,'review2',verdict()]]},true],
+    ['newer run without metadata on a second card',{runs:[[2,'review2',null]]},true],
+    ['newer approval by another reviewer after a rejection on a second card',{metadata:verdict('changes_requested'),runs:[[2,'review2',verdict('approved'),{profile:'claude-engineering'}]]},false],
+    ['newer approval on an unlinked card after a rejection',{metadata:verdict('changes_requested'),runs:[[2,'review2',verdict('approved'),{linked:false}]]},false],
+    ['rejection on a second card superseded by a newer approval on that card',{runs:[[2,'review2',verdict('changes_requested')],[3,'review2',verdict('approved')]]},true],
+    ['approval on a second card superseded by a newer rejection on that card',{runs:[[2,'review2',verdict('approved')],[3,'review2',verdict('changes_requested')]]},false],
   ];
   for (const [detail,card,admitted] of cases) {
     const s=setup(t,withKanban);

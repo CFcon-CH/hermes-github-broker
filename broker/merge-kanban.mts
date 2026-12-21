@@ -12,21 +12,26 @@ const REVIEWERS:Record<Runtime,string> = {
   claude:'codex-engineering-qa', codex:'claude-engineering', qwen:'claude-engineering',
 };
 // Hermes boards record a finished run as status 'done' or 'completed'; either way the outcome must be 'completed'.
-// The newest run recorded for the exact target (repository, PR, head) decides across every review card, so a later
-// verdict on another card supersedes an older approval; the run must also still be the newest run on its own card.
-const DONE_REVIEW = `WITH target AS (SELECT * FROM task_runs
-  WHERE json_extract(metadata, '$.mergeReview.repository') = ?
-    AND json_extract(metadata, '$.mergeReview.prNumber') = ?
-    AND json_extract(metadata, '$.mergeReview.sha') = ?)
-SELECT 1 FROM target AS run
-JOIN tasks AS review ON review.id = run.task_id
-JOIN task_links AS link ON link.child_id = review.id
-JOIN tasks AS builder ON builder.id = link.parent_id
-WHERE run.id = (SELECT max(id) FROM target) AND run.id = (SELECT max(id) FROM task_runs WHERE task_id = review.id)
-  AND review.status = 'done' AND review.assignee = ? AND run.profile = review.assignee
-  AND run.status IN ('done','completed') AND run.outcome = 'completed'
-  AND builder.id <> review.id AND builder.status IN ('done','archived') AND builder.assignee IN (?,?)
-  AND json_extract(run.metadata, '$.review_outcome') = 'approved' LIMIT 1`;
+const DONE_REVIEW = `
+-- A run is decisive only when it is the newest run on its own card (a later run on the same card, whatever it records,
+-- supersedes the card's earlier runs), its card is a done review by the expected reviewer and linked to a finished
+-- builder card, and it records a verdict for the exact target (repository, PR, head). Rows that are not decisive
+-- (unlinked card, another reviewer, no verdict) are ignored. The newest decisive run across all cards decides, and
+-- only an approval admits, so a later verdict of any kind on another linked card supersedes an older approval.
+SELECT 1 FROM (SELECT json_extract(run.metadata, '$.review_outcome') AS verdict FROM task_runs AS run
+  JOIN tasks AS review ON review.id = run.task_id
+  WHERE json_extract(run.metadata, '$.mergeReview.repository') = ?
+    AND json_extract(run.metadata, '$.mergeReview.prNumber') = ?
+    AND json_extract(run.metadata, '$.mergeReview.sha') = ?
+    AND run.id = (SELECT max(id) FROM task_runs WHERE task_id = review.id)
+    AND review.status = 'done' AND review.assignee = ? AND run.profile = review.assignee
+    AND run.status IN ('done','completed') AND run.outcome = 'completed'
+    AND json_extract(run.metadata, '$.review_outcome') IS NOT NULL
+    AND EXISTS (SELECT 1 FROM task_links AS link JOIN tasks AS builder ON builder.id = link.parent_id
+      WHERE link.child_id = review.id AND builder.id <> review.id
+        AND builder.status IN ('done','archived') AND builder.assignee IN (?,?))
+  ORDER BY run.id DESC LIMIT 1)
+WHERE verdict = 'approved'`;
 
 /** The protected repository policy opts into the operator's local default board, never a caller-selected path. */
 export async function kanbanApproved(c:Context, author:Runtime):Promise<boolean> {
