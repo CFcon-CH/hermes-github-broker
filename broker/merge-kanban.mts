@@ -11,12 +11,13 @@ const BUILDERS:Record<Runtime,readonly [string,string]> = {
 const REVIEWERS:Record<Runtime,string> = {
   claude:'codex-engineering-qa', codex:'claude-engineering', qwen:'claude-engineering',
 };
+// Hermes boards record a finished run as status 'done' or 'completed'; either way the outcome must be 'completed'.
 const DONE_REVIEW = `SELECT 1 FROM tasks AS review
 JOIN task_links AS link ON link.child_id = review.id
 JOIN tasks AS builder ON builder.id = link.parent_id
 JOIN task_runs AS run ON run.id = (SELECT max(id) FROM task_runs WHERE task_id = review.id)
 WHERE review.status = 'done' AND review.assignee = ? AND run.profile = review.assignee
-  AND run.status = 'done' AND run.outcome = 'completed'
+  AND run.status IN ('done','completed') AND run.outcome = 'completed'
   AND builder.id <> review.id AND builder.status IN ('done','archived') AND builder.assignee IN (?,?)
   AND json_extract(run.metadata, '$.review_outcome') = 'approved'
   AND json_extract(run.metadata, '$.mergeReview.repository') = ?

@@ -53,10 +53,15 @@ function setup(t:T, edit:(p:Record<string,any>)=>void=withMerge('rebase'), pr:Re
   const verify=(operationId:string)=>send({operationId,operation:'verify'});
   const puts=()=>api.calls.filter(c=>c.method==='PUT');
   const receipts=()=>fs.readdirSync(path.join(root,'receipts'));
-  return {root,api,evidence,responses,send,merge,verify,puts,receipts};
+  const tokens=()=>api.calls.filter(c=>c.url.endsWith('/access_tokens')).map(c=>c.body.permissions);
+  return {root,api,evidence,responses,send,merge,verify,puts,receipts,tokens};
 }
-test('pr.merge requests exactly contents:write',()=>{
-  assert.deepEqual(permissionsFor('pr.merge',false),{contents:'write'});
+test('Claude pr.merge verification requests exactly contents:write on a public repository',async t=>{
+  assert.deepEqual(permissionsFor('pr.merge',false,false,true,'claude'),{contents:'write'});
+  const s=setup(t), operationId=randomUUID();
+  assert.equal((await s.merge(operationId)).ok,true);
+  assert.equal((await s.verify(operationId)).ok,true);
+  assert.deepEqual(s.tokens(),[{contents:'write',pull_requests:'read',checks:'read'},{contents:'write'}]);
 });
 test('Claude refuses a red exact-head check before sending a merge or writing a receipt',async t=>{
   const s=setup(t);
@@ -67,7 +72,7 @@ test('Claude refuses a red exact-head check before sending a merge or writing a 
   assert.deepEqual(s.receipts(),[]);
 });
 const withKanban = (p:Record<string,any>) => { p.runtimes.claude.repositories[0].merge = {method:'rebase',kanban:true}; };
-function kanbanBoard(root:string, {linked=true,reviewStatus='done',profile='codex-engineering-qa',head=HEAD}={}) {
+function kanbanBoard(root:string, {linked=true,reviewStatus='done',profile='codex-engineering-qa',head=HEAD,runStatus='done',outcome='completed'}={}) {
   const file=path.resolve(root,'..','kanban.db');
   const db=new DatabaseSync(file);
   db.exec(`PRAGMA journal_mode=WAL;
@@ -77,14 +82,15 @@ function kanbanBoard(root:string, {linked=true,reviewStatus='done',profile='code
     INSERT INTO tasks VALUES ('builder','done','claude-engineering');`);
   db.prepare('INSERT INTO tasks VALUES (?,?,?)').run('review',reviewStatus,profile);
   if (linked) db.exec("INSERT INTO task_links VALUES ('builder','review')");
-  db.prepare('INSERT INTO task_runs VALUES (?,?,?,?,?,?)').run(1,'review','done','completed',profile,
+  db.prepare('INSERT INTO task_runs VALUES (?,?,?,?,?,?)').run(1,'review',runStatus,outcome,profile,
     JSON.stringify({review_outcome:'approved',mergeReview:{repository,prNumber:80,sha:head}}));
   return db;
 }
-test('Claude admits a linked done cross-review card recorded on the configured local board without GitHub approval',async t=>{
+// Hermes writes a finished run either as status 'done' or as status 'completed', both with outcome 'completed'.
+for (const runStatus of ['done','completed']) test(`Claude admits a linked done cross-review card whose last run is ${runStatus} on the configured local board without GitHub approval`,async t=>{
   const s=setup(t,withKanban);
   s.evidence.reviews=[];
-  const db=kanbanBoard(s.root);
+  const db=kanbanBoard(s.root,{runStatus});
   try { assert.equal((await s.merge()).ok,true); }
   finally { db.close(); }
   assert.equal(s.puts().length,1);
@@ -168,7 +174,8 @@ test('Claude refuses uncertain or nonlinear incoming commit history',async t=>{
   await noMerge(s,'unbound endpoint');
 });
 test('a missing, unrelated, stale, unfinished or self-reviewed Kanban card is not authority',async t=>{
-  for (const card of [{linked:false},{reviewStatus:'running'},{profile:'claude-engineering'},{head:'d'.repeat(40)}]) {
+  for (const card of [{linked:false},{reviewStatus:'running'},{profile:'claude-engineering'},{head:'d'.repeat(40)},
+    {runStatus:'running'},{runStatus:'completed',outcome:'failed'},{outcome:'failed'}]) {
     const s=setup(t,withKanban);
     s.evidence.reviews=[];
     const db=kanbanBoard(s.root,card);
@@ -226,7 +233,7 @@ test('a private hermes- repository merges with Checks and PR read, and verify ne
   const s=setup(t,withMerge('rebase'),{},true), operationId=randomUUID();
   assert.equal((await s.merge(operationId)).status,'verified');
   assert.equal((await s.verify(operationId)).status,'verified');
-  assert.deepEqual(s.api.calls.filter(c=>c.url.endsWith('/access_tokens')).map(c=>c.body.permissions),
+  assert.deepEqual(s.tokens(),
     [{contents:'write',pull_requests:'read',checks:'read'},{contents:'write',pull_requests:'read'}]);
   assert.equal(s.puts().length,1);
 });
@@ -236,7 +243,7 @@ for (const method of ['rebase','squash']) test(`Claude pr.merge merges at the he
   assert.equal(result.ok,true,JSON.stringify(result));assert.equal(result.operation,'pr.merge');assert.equal(result.status,'verified');
   assert.equal(result.prNumber,80);assert.equal(result.targetId,8000);assert.equal(result.mergeSha,MERGED);assert.equal(result.attribution,'bot-actor');
   assert.deepEqual(s.puts().map(c=>[c.url,c.body]),[['/repos/example/project/pulls/80/merge',{sha:HEAD,merge_method:method}]]);
-  assert.deepEqual(s.api.calls.filter(c=>c.url.endsWith('/access_tokens')).map(c=>c.body.permissions),[{contents:'write',pull_requests:'read',checks:'read'}]);
+  assert.deepEqual(s.tokens(),[{contents:'write',pull_requests:'read',checks:'read'}]);
   assert.deepEqual(s.api.mutations().map(c=>c.method),['PUT']);
   assert.equal((await s.merge(operationId)).ok,true);assert.equal((await s.verify(operationId)).ok,true);
   assert.equal(s.puts().length,1);
