@@ -76,8 +76,9 @@ export function validatePolicy(value: unknown, runtime: Runtime, request: Reques
     const entry = repositories.find(r => r.slug === request.repository);
     if (!entry) fail('policy-invalid');
     if (request.operation === 'identity' ? !v2 : request.operation !== 'verify' && !selected.operations.includes(request.operation)) fail('policy-invalid');
-    if (request.operation === 'pr.merge' && !entry.merge) fail('policy-invalid');
-    if (runtime === 'claude' && request.operation === 'pr.merge') {
+    // Only the Claude App merges, and only through the broker's own merge guard.
+    if (request.operation === 'pr.merge') {
+      if (runtime !== 'claude' || !entry.merge) fail('policy-invalid');
       result.reviewBots = (Object.entries(runtimes) as [Runtime,Identity][]).map(([runtime,{botId,botLogin}])=>({runtime,botId,botLogin}));
     }
     if (request.operation === 'tag.create' && !entry.tag) fail('policy-invalid');

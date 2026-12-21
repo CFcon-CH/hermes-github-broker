@@ -47,19 +47,12 @@ const seedPull = (f:Flow, state:'closed'|'open') => f.api.pulls.set(80,{
   user:{...BOTS[1],type:'Bot'},
 });
 
-test('private pr.merge admits and reads back with pull request access, including explicit verify',async t=>{
+test('private pr.merge stays Claude-only: Codex is refused before any provider call',async t=>{
   const f = privateFlow(t);
   seedPull(f,'open');
-  f.api.control.mergeSha = 'b'.repeat(64);
-  await writeAndVerify(f,'pr.merge',{prNumber:80,sha},[merge,merge]);
-});
-
-test('private pr.merge reaches the closed-target refusal without sending a merge',async t=>{
-  const f = privateFlow(t);
-  seedPull(f,'closed');
   const response = await f.send({operation:'pr.merge',operationId:randomUUID(),prNumber:80,sha});
-  assert.equal(response.error,'target-refused');
-  assert.deepEqual(f.api.mutations(),[]);
+  assert.equal(response.error,'policy-invalid');
+  assert.deepEqual(f.api.calls,[]);
 });
 
 function useCredential(f:Flow, onPush:()=>void):NonNullable<Dependencies['push']> {
