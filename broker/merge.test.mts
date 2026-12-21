@@ -185,9 +185,9 @@ type Outcome = 'approved'|'veto'|'none';
 // The board's outcome is observed both without and beside a current exact-head GitHub approval: a board approval admits
 // on its own, a veto refuses even beside the GitHub approval and before the reviews are read, and no board evidence
 // leaves the decision to the GitHub reviews as before.
-async function boardDecides(t:T, outcome:Outcome, detail:string, board:(root:string)=>{close:()=>void}|undefined) {
+async function boardDecides(t:T, outcome:Outcome, detail:string, board:(root:string)=>{close:()=>void}|undefined, policy=withKanban) {
   for (const github of [false,true]) {
-    const s=setup(t,withKanban), label=`${detail} (GitHub approval: ${github})`;
+    const s=setup(t,policy), label=`${detail} (GitHub approval: ${github})`;
     let reviewed=false;
     s.responses.afterReviews=()=>{ reviewed=true; };
     if (!github) s.evidence.reviews=[];
@@ -196,20 +196,36 @@ async function boardDecides(t:T, outcome:Outcome, detail:string, board:(root:str
       if (outcome==='approved' || (outcome==='none' && github)) assert.equal((await s.merge()).ok,true,label);
       else await noMerge(s,label);
     } finally { db?.close(); }
-    assert.equal(reviewed,outcome!=='approved' && outcome!=='veto',label);
+    assert.equal(reviewed,outcome==='none',label);
   }
 }
-test('a missing, unrelated, stale, unfinished or self-reviewed Kanban card is no board evidence',async t=>{
-  for (const card of [{linked:false},{builder:'codex-engineering-qa'},{reviewStatus:'running'},{profile:'claude-engineering'},{head:'d'.repeat(40)},
-    {runStatus:'running'},{runStatus:'completed',outcome:'failed'},{outcome:'failed'}]) await boardDecides(t,'none',JSON.stringify(card),root=>kanbanBoard(root,card));
+test('a Kanban card by another reviewer or for another head is no board evidence; without the opt-in the board is ignored',async t=>{
+  for (const card of [{profile:'claude-engineering'},{head:'d'.repeat(40)}]) await boardDecides(t,'none',JSON.stringify(card),root=>kanbanBoard(root,card));
+  await boardDecides(t,'none','rejection on a board without the opt-in',root=>kanbanBoard(root,{metadata:verdict('changes_requested')}),withMerge('rebase'));
+});
+test('an unlinked, unfinished, failed or self-reviewed approval card vetoes',async t=>{
+  for (const card of [{linked:false},{builder:'codex-engineering-qa'},{reviewStatus:'running'},{runStatus:'running'},
+    {runStatus:'completed',outcome:'failed'},{outcome:'failed'}]) await boardDecides(t,'veto',JSON.stringify(card),root=>kanbanBoard(root,card));
+});
+test('an opted-in board that cannot be read, queried or parsed fails closed',async t=>{
   const file=(root:string)=>path.resolve(root,'..','kanban.db');
-  await boardDecides(t,'none','no board',()=>undefined);
-  await boardDecides(t,'none','board path is not a file',root=>{ fs.mkdirSync(file(root)); return undefined; });
-  await boardDecides(t,'none','board path has multiple hardlinks',root=>{
-    const db=kanbanBoard(root);
-    fs.linkSync(file(root),`${file(root)}.hardlink`);
-    return db;
-  });
+  const unreadable:readonly [string,(root:string)=>{close:()=>void}|undefined][]=[
+    ['no board',()=>undefined],
+    ['board path is not a file',root=>{ fs.mkdirSync(file(root)); return undefined; }],
+    ['board path has multiple hardlinks',root=>{
+      const db=kanbanBoard(root);
+      fs.linkSync(file(root),`${file(root)}.hardlink`);
+      return db;
+    }],
+    ['board file is not a database',root=>{ fs.writeFileSync(file(root),'not a database'); return undefined; }],
+    ['board without the Kanban tables',root=>{
+      const db=new DatabaseSync(file(root));
+      db.exec('CREATE TABLE unrelated (id INTEGER)');
+      return db;
+    }],
+    ['malformed run metadata',root=>kanbanBoard(root,{runs:[[2,'review2','{not json']]})],
+  ];
+  for (const [detail,board] of unreadable) await boardDecides(t,'veto',detail,board);
 });
 test('the newest verdict by the reviewer for the exact target decides: an approval only if it qualifies, any other verdict vetoes',async t=>{
   const other='d'.repeat(40);
@@ -243,14 +259,14 @@ test('the newest verdict by the reviewer for the exact target decides: an approv
     ['newer unknown verdict by another reviewer on a second card',{runs:[[2,'review2',verdict('lgtm'),{profile:'claude-engineering'}]]},'approved'],
     ['newer run without a verdict on a second card',{runs:[[2,'review2',verdict()]]},'approved'],
     ['newer run without metadata on a second card',{runs:[[2,'review2',null]]},'approved'],
-    // A newest approval that fails a strict check is no board evidence; an older approval never stands in for it.
-    ['newer run without a verdict on the same card',{runs:[[2,'review',verdict()]]},'none'],
-    ['newer run without metadata on the same card',{runs:[[2,'review',null]]},'none'],
-    ['newer run for another head on the same card',{runs:[[2,'review',verdict('approved',other)]]},'none'],
-    ['newer approval on an unlinked card after a rejection',{metadata:verdict('changes_requested'),runs:[[2,'review2',verdict('approved'),{linked:false}]]},'none'],
-    ['stale newest approval on a second card after a qualifying approval on the first',{runs:[[2,'review2',verdict('approved')],[3,'review2',verdict()]]},'none'],
-    ['newest approval on a second card superseded by a run for another head',{runs:[[2,'review2',verdict('approved')],[3,'review2',verdict('approved',other)]]},'none'],
-    ['newest approval on an unfinished second card after a qualifying approval on the first',{runs:[[2,'review2',verdict('approved'),{status:'running'}]]},'none'],
+    // A newest approval that fails a strict check vetoes; neither an older approval nor a GitHub approval stands in for it.
+    ['newer run without a verdict on the same card',{runs:[[2,'review',verdict()]]},'veto'],
+    ['newer run without metadata on the same card',{runs:[[2,'review',null]]},'veto'],
+    ['newer run for another head on the same card',{runs:[[2,'review',verdict('approved',other)]]},'veto'],
+    ['newer approval on an unlinked card after a rejection',{metadata:verdict('changes_requested'),runs:[[2,'review2',verdict('approved'),{linked:false}]]},'veto'],
+    ['stale newest approval on a second card after a qualifying approval on the first',{runs:[[2,'review2',verdict('approved')],[3,'review2',verdict()]]},'veto'],
+    ['newest approval on a second card superseded by a run for another head',{runs:[[2,'review2',verdict('approved')],[3,'review2',verdict('approved',other)]]},'veto'],
+    ['newest approval on an unfinished second card after a qualifying approval on the first',{runs:[[2,'review2',verdict('approved'),{status:'running'}]]},'veto'],
     // Without any candidate the board has no evidence.
     ['missing verdict',{metadata:verdict()},'none'],
     ['missing review target',{metadata:JSON.stringify({review_outcome:'approved'})},'none'],

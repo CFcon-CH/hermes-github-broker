@@ -71,7 +71,9 @@ bot at the receipt SHA. For Claude, `merge-guard.mts` validates exact-head check
 runs, workflow-free linear history and exact-head independent review; then the
 handler re-reads the PR before issuing the single head-bound PUT. `merge-kanban.mts`
 can read a linked, completed review from the opted-in local default board without
-trusting request fields or comments. GitHub's branch rules remain the atomic
+trusting request fields or comments; an opted-in board that cannot be read or
+whose newest verdict does not qualify vetoes, and only a board without evidence
+defers to the GitHub reviews. GitHub's branch rules remain the atomic
 provider-side gate.
 `ready.mts` binds an open same-repository draft to its head and base, selects
 the latest matching run of the opted-in `pull_request` workflow and requires a

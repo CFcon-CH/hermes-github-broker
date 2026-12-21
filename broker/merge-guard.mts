@@ -85,8 +85,11 @@ export async function checkClaudeMerge(c:Context, item:Data):Promise<void> {
   const author = c.identity.reviewBots!.find(bot=>isBotActor(bot,item.user));
   if (!author) return refuse();
   await workflowsUnchanged(c,item,sha);
-  // A known board rejection refuses outright; only a board without evidence defers to the GitHub reviews.
-  const board = await kanbanVerdict(c,author.runtime);
-  if (board === 'veto') return refuse();
-  if (board !== 'approved' && !await githubApproved(c,author.botId,sha)) refuse();
+  // 'none' is the only branch that defers to the GitHub reviews; a board approval admits on its own, and a veto (or any
+  // value outside the verdict type) refuses before the reviews are read.
+  switch (await kanbanVerdict(c,author.runtime)) {
+    case 'none': if (!await githubApproved(c,author.botId,sha)) refuse(); return;
+    case 'approved': return;
+    default: return refuse();
+  }
 }
