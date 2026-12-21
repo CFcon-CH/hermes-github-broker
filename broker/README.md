@@ -316,7 +316,9 @@ GitHub independently enforces configured branch rules at merge time. Keep strict
 branch rules without an App bypass: broker snapshots are not an atomic
 compare-and-set for base, reviews or checks. The GitHub merge API pins only the
 head in `PUT /repos/{owner}/{repo}/pulls/{n}/merge` with `{sha, merge_method}`.
-Other runtimes retain the existing merge preflight and policy opt-in.
+Only the Claude runtime merges: for any other runtime `pr.merge` returns
+`policy-invalid` before any key read or provider call, even when its policy lists
+the operation and the repository has a `merge` entry.
 
 The receipt is known before that PUT, so a lost answer is settled by `verify` or
 a retry with the same operationId, never by a second PUT. Readback requires
@@ -386,7 +388,8 @@ bot user IDs whose commits that runtime may push, and whose closed pull request
 branches `branch.delete` may remove, default its own bot only.
 A version 2 repository entry may add `merge: {"method": "rebase"|"squash"|"merge"}`;
 `pr.merge`, even when listed in the runtime's operations, returns `policy-invalid`
-before any key read or provider call for a repository without that entry.
+before any key read or provider call for a repository without that entry, and
+for every runtime other than `claude`.
 To use the local Kanban route, set `"kanban": true` inside the Claude repository's
 `merge` entry. Only enable it when the operator trusts the canonical default
 `<OS account home>/.hermes/kanban.db` and its writers. The broker opens it read-only;

@@ -21,10 +21,13 @@ const snapshot = (sha:string) => ({checks:{total_count:2,check_runs:[
 reviews:[{user:actor(1),state:'APPROVED',commit_id:sha}] as unknown[]});
 const baseSHA = (sha:string) => 'c'.repeat(sha.length);
 const withMerge = (method:string) => (p:Record<string,any>) => { for (const r of Object.values(p.runtimes) as any[]) r.repositories[0].merge = {method}; };
-function setup(t:T, runtime:'claude'|'codex'='claude', edit:(p:Record<string,any>)=>void=withMerge('rebase'), pr:Record<string,unknown>={}) {
-  const root=brokerRoot(t,runtime,edit), api=fakeGithub(runtime), run=runtime==='claude'?claude:codex;
+const PRIVATE = 'example/hermes-project';
+const asPrivate = (edit:(p:Record<string,any>)=>void) => (p:Record<string,any>) => { edit(p); Object.assign(p.runtimes.claude.repositories[0],{slug:PRIVATE,private:true}); };
+function setup(t:T, runtime:'claude'|'codex'='claude', edit:(p:Record<string,any>)=>void=withMerge('rebase'), pr:Record<string,unknown>={}, hidden=false) {
+  const slug=hidden?PRIVATE:repository, root=brokerRoot(t,runtime,hidden?asPrivate(edit):edit), api=fakeGithub(runtime,undefined,slug), run=runtime==='claude'?claude:codex;
+  api.control.privateRepo=hidden;
   api.pulls.set(80,{id:8000,number:80,state:'open',merged:false,draft:false,mergeable:true,merge_commit_sha:null,merged_by:null,
-    changed_files:1,user:actor(0),base:{ref:'main',sha:baseSHA(HEAD),repo:{full_name:repository}},head:{ref:'feat/m',sha:HEAD,repo:{full_name:repository}},...pr});
+    changed_files:1,user:actor(0),base:{ref:'main',sha:baseSHA(HEAD),repo:{full_name:slug}},head:{ref:'feat/m',sha:HEAD,repo:{full_name:slug}},...pr});
   const sha=api.pulls.get(80).head?.sha ?? HEAD, evidence=snapshot(sha);
   const base=baseSHA(sha);
   const compare:Record<string,unknown>={base_commit:{sha:base},merge_base_commit:{sha:base},total_commits:1,commits:[{sha}]};
@@ -36,14 +39,14 @@ function setup(t:T, runtime:'claude'|'codex'='claude', edit:(p:Record<string,any
     if (endpoint.pathname.endsWith(`/commits/${sha}/check-runs`) && endpoint.search==='?filter=all&per_page=100') return Promise.resolve(Response.json(evidence.checks));
     if (endpoint.pathname.endsWith(`/compare/${base}...${sha}`) && endpoint.search==='?per_page=10&page=1') return Promise.resolve(Response.json({...compare,files:evidence.files}));
     const commit=commits.get(endpoint.pathname.split('/').at(-1)!);
-    if (endpoint.pathname.startsWith(`/repos/${repository}/commits/`) && commit && !endpoint.search) return Promise.resolve(Response.json(commit));
+    if (endpoint.pathname.startsWith(`/repos/${slug}/commits/`) && commit && !endpoint.search) return Promise.resolve(Response.json(commit));
     if (endpoint.pathname.endsWith('/pulls/80/reviews') && endpoint.search==='?per_page=100') {
       responses.afterReviews();
       return Promise.resolve(Response.json(evidence.reviews));
     }
     return api.fetch(url,init);
   };
-  const send=(request:Record<string,unknown>)=>run(JSON.stringify({repository,...request}),{root,fetch:fetcher});
+  const send=(request:Record<string,unknown>)=>run(JSON.stringify({repository:slug,...request}),{root,fetch:fetcher});
   const merge=(operationId=randomUUID(),sha=HEAD)=>send({operationId,operation:'pr.merge',prNumber:80,sha});
   const verify=(operationId:string)=>send({operationId,operation:'verify'});
   const puts=()=>api.calls.filter(c=>c.method==='PUT');
@@ -191,14 +194,26 @@ test('Claude refreshes the PR after evidence reads and refuses drafted or moved 
     await noMerge(s,JSON.stringify(change));
   }
 });
-for (const [runtime,method] of [['claude','rebase'],['codex','squash']] as const) test(`${runtime} pr.merge merges at the head with the policy method, verifies and never replays`,async t=>{
-  const s=setup(t,runtime,withMerge(method)), operationId=randomUUID();
+test('only Claude merges: another runtime with pr.merge and a merge entry is refused before any provider call',async t=>{
+  const s=setup(t,'codex');
+  assert.equal((await s.merge()).error,'policy-invalid');
+  assert.deepEqual(s.api.calls,[]);assert.deepEqual(s.receipts(),[]);
+});
+test('a private hermes- repository merges with Checks and PR read, and verify needs only PR read',async t=>{
+  const s=setup(t,'claude',withMerge('rebase'),{},true), operationId=randomUUID();
+  assert.equal((await s.merge(operationId)).status,'verified');
+  assert.equal((await s.verify(operationId)).status,'verified');
+  assert.deepEqual(s.api.calls.filter(c=>c.url.endsWith('/access_tokens')).map(c=>c.body.permissions),
+    [{contents:'write',pull_requests:'read',checks:'read'},{contents:'write',pull_requests:'read'}]);
+  assert.equal(s.puts().length,1);
+});
+for (const method of ['rebase','squash']) test(`Claude pr.merge merges at the head with the ${method} policy method, verifies and never replays`,async t=>{
+  const s=setup(t,'claude',withMerge(method)), operationId=randomUUID();
   const result=await s.merge(operationId);
   assert.equal(result.ok,true,JSON.stringify(result));assert.equal(result.operation,'pr.merge');assert.equal(result.status,'verified');
   assert.equal(result.prNumber,80);assert.equal(result.targetId,8000);assert.equal(result.mergeSha,MERGED);assert.equal(result.attribution,'bot-actor');
   assert.deepEqual(s.puts().map(c=>[c.url,c.body]),[['/repos/example/project/pulls/80/merge',{sha:HEAD,merge_method:method}]]);
-  const scopes=runtime==='claude'?{contents:'write',pull_requests:'read',checks:'read'}:{contents:'write'};
-  assert.deepEqual(s.api.calls.filter(c=>c.url.endsWith('/access_tokens')).map(c=>c.body.permissions),[scopes]);
+  assert.deepEqual(s.api.calls.filter(c=>c.url.endsWith('/access_tokens')).map(c=>c.body.permissions),[{contents:'write',pull_requests:'read',checks:'read'}]);
   assert.deepEqual(s.api.mutations().map(c=>c.method),['PUT']);
   assert.equal((await s.merge(operationId)).ok,true);assert.equal((await s.verify(operationId)).ok,true);
   assert.equal(s.puts().length,1);
