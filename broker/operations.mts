@@ -14,7 +14,7 @@ import { readyHandler } from './ready.mts';
 import { tagHandler } from './tag-create.mts';
 export type Dependencies = {root?:string; fetch?:typeof fetch; now?:()=>number; cwd?:string; push?:{url?:string; helperScript?:string; git?:(dir:string, args:string[], env:NodeJS.ProcessEnv)=>Promise<{ok:boolean; out:string}>}; env?:NodeJS.ProcessEnv};
 /** Everything one operation needs after policy, admission and authentication; `permit` creates the operation's one credential grant (see ReceiptStore.permit) and returns its nonce and remover. */
-export type Context = {http:Http; token:string; target:Record<string,unknown>; request:Request; identity:Identity; repo:Identity['repositories'][number]; runtime:Runtime; now:number; deps:Dependencies; permit:()=>{nonce:string; revoke:()=>void}; pushLease?:string; tagPresent?:boolean};
+export type Context = {http:Http; token:string; target:Record<string,unknown>; request:Request; identity:Identity; repo:Identity['repositories'][number]; runtime:Runtime; now:number; root:string; deps:Dependencies; permit:()=>{nonce:string; revoke:()=>void}; pushLease?:string; tagPresent?:boolean};
 export type Kind = 'issue'|'push'|'pull'|'run'|'branch'|'tag';
 export type Handler = {
   kind:Kind;
@@ -42,9 +42,10 @@ export const HANDLERS: Record<Operation, Handler> = {
  * this set, and refuses a token that carries anything beyond it and metadata:read.
  * Labels on a new pull request are written through the issue labels of that PR.
  */
-export function permissionsFor(operation:Operation, labels:boolean, privateRepo=false, verify=false):Permissions {
+export function permissionsFor(operation:Operation, labels:boolean, privateRepo=false, verify=false, runtime?:Runtime):Permissions {
   if (operation==='tag.create') return {contents:verify?'read':'write'};
   if (operation.startsWith('issue.')) return {issues:'write'};
+  if (operation==='pr.merge' && runtime==='claude' && !verify) return {contents:'write',pull_requests:'read',checks:'read'};
   if (operation==='branch.push'||operation==='pr.merge'||operation==='branch.delete') {
     // Merge also reads the PR during verification; deletion only reads PRs at admission.
     if (privateRepo && (operation==='pr.merge' || operation==='branch.delete' && !verify)) return {contents:'write',pull_requests:'read'};

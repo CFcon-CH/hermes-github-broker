@@ -13,16 +13,16 @@ import type { Operation } from './contract.mts';
 
 stubWindowsAcl();
 isolateProcess();
-const repository = 'example/project', branch = 'feat/private', sha = 'a'.repeat(64);
+const repository = 'example/hermes-project', branch = 'feat/private', sha = 'a'.repeat(64);
 const contents = {contents:'write'}, pulls = {pull_requests:'write'}, issues = {issues:'write'}, actions = {actions:'write'};
 const merge = {...contents,pull_requests:'read'}, create = {...pulls,contents:'read',...issues};
 const privateFlow = (t:TestContext, refs?: (branch:string)=>string|undefined) => {
-  const api = fakeGithub('codex',refs);
+  const api = fakeGithub('codex',refs,repository);
   api.control.privateRepo = true;
   const root = brokerRoot(t,'codex',p=>{
     const runtime = p.runtimes.codex;
     runtime.operations.push('issue.comment','issue.update','token.read');
-    Object.assign(runtime.repositories[0],{private:true,merge:{method:'squash'}});
+    Object.assign(runtime.repositories[0],{slug:repository,private:true,merge:{method:'squash'}});
   });
   const send = (request:Record<string,unknown>, deps:Partial<Dependencies>={}) =>
     execute('codex',JSON.stringify({repository,...request}),{root,fetch:api.fetch,...deps});
@@ -63,7 +63,7 @@ test('private pr.merge reaches the closed-target refusal without sending a merge
 });
 
 function useCredential(f:Flow, onPush:()=>void):NonNullable<Dependencies['push']> {
-  return {url:'https://push.invalid/example/project.git',git:async (_dir,args,env)=>{
+  return {url:`https://push.invalid/${repository}.git`,git:async (_dir,args,env)=>{
     const config = args.find(arg=>arg.startsWith('credential.helper=!'));
     assert(config);
     const operationId = config.split(' ').at(-1)!;

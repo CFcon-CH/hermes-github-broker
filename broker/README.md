@@ -51,7 +51,7 @@ Git calls covered by each token:
 | `issue.*` | `issues: write` |
 | `branch.push` | `contents: write` |
 | `tag.create` | `contents: write`; standalone `verify` uses only `contents: read` |
-| `pr.merge` | `contents: write`, plus `pull_requests: read` for a private repository, including `verify` |
+| `pr.merge` | `contents: write`, plus `pull_requests: read` for private repositories; Claude admission always adds `pull_requests: read` and `checks: read`. Standalone `verify` does not need Checks. |
 | `branch.delete` | `contents: write`, plus `pull_requests: read` for admission on a private repository; standalone `verify` only reads the ref |
 | `pr.create` | `pull_requests: write`, plus `contents: read` for private creation (not standalone `verify`) and `issues: write` when labels are given |
 | `pr.update`, `pr.comment` | `pull_requests: write` |
@@ -292,13 +292,32 @@ write again. An acknowledged attempt that needs another readback can be checked
 with `verify` or retried using the same operationId.
 
 `pr.merge` merges one pull request once, at the exact head the caller names, with
-the merge method of the repository's policy entry. Preflight reads the PR once and
+the merge method of the repository's policy entry. Preflight reads the PR and
 refuses with `target-refused`, before any receipt, unless it is open, unmerged and
 not a draft, its base is the repository default branch, its head is in the same
 repository (no fork), its head SHA equals the request `sha`, and `mergeable` is
-`true` (`null`, not yet computed, also refuses; retry later). The broker evaluates
-no checks, reviews or rulesets itself: GitHub's branch rules enforce them when it
-answers `PUT /repos/{owner}/{repo}/pulls/{n}/merge` with `{sha, merge_method}`.
+`true` (`null`, not yet computed, also refuses; retry later).
+
+Claude admission additionally requires all check runs on that exact head to be
+completed with `success`, including `SonarCloud Code Analysis` from the SonarCloud
+GitHub App (ID 12526). It refuses an incomplete check inventory, workflow changes
+in the comparison or any incoming commit (including removals and either side of
+renames), and histories it cannot fully inspect. The bounded preflight accepts at
+most 100 check runs, 10 linear incoming commits, 299 net files and 29 files per
+commit. Red historical check runs are not hidden by GitHub's default `latest`
+filter. The PR author must match a configured App's GitHub bot identity. Review
+evidence is a current `APPROVED` review of the same head by a different configured
+App bot, or an approved cross-review on the optional local Kanban board described
+below. Plain comments never count. A full review page is refused as incomplete.
+Before the write-ahead receipt, a fresh PR read must still match the original PR
+and base SHA, with all common preconditions intact.
+
+GitHub independently enforces configured branch rules at merge time. Keep strict
+branch rules without an App bypass: broker snapshots are not an atomic
+compare-and-set for base, reviews or checks. The GitHub merge API pins only the
+head in `PUT /repos/{owner}/{repo}/pulls/{n}/merge` with `{sha, merge_method}`.
+Other runtimes retain the existing merge preflight and policy opt-in.
+
 The receipt is known before that PUT, so a lost answer is settled by `verify` or
 a retry with the same operationId, never by a second PUT. Readback requires
 `merged` true, `merged_by` this runtime's bot and the head still at the receipt
@@ -368,6 +387,22 @@ branches `branch.delete` may remove, default its own bot only.
 A version 2 repository entry may add `merge: {"method": "rebase"|"squash"|"merge"}`;
 `pr.merge`, even when listed in the runtime's operations, returns `policy-invalid`
 before any key read or provider call for a repository without that entry.
+To use the local Kanban route, set `"kanban": true` inside the Claude repository's
+`merge` entry. Only enable it when the operator trusts the canonical default
+`<OS account home>/.hermes/kanban.db` and its writers. The broker opens it read-only;
+a caller-supplied board path, free-text comment or task ID is not evidence. The
+review must be a linked child in `done`, with a completed run under the cross-review
+profile for the author's implementation profile (Claude → Codex, Codex/Qwen →
+Claude). Its latest run must record structured metadata, for example:
+
+```json
+{"review_outcome":"approved","mergeReview":{"repository":"example/hermes-project","prNumber":123,"sha":"0123456789abcdef0123456789abcdef01234567"}}
+```
+
+An unavailable board or nonmatching entry cannot authorize a merge; the GitHub
+review route still applies. Board provisioning and actual GitHub review submission
+are outside this broker change.
+
 To enable `pr.ready`, list it in the selected runtime's operations and add
 `"ready": {"workflowId": 123}` to its repository entry. Use the positive numeric
 ID of the trusted Actions workflow. An omitted opt-in returns `policy-invalid`
@@ -380,8 +415,10 @@ repositories (`slug`, numeric `id`, optional `private` and `moduleLabels`, in ve
 control by an authorized operator. No request field grants publication authority.
 
 For a private repository, use an entry such as
-`{"slug":"example/private-project","id":123,"private":true}` in either policy
-version. Omit `private` for a public repository; `false` and any other value
+`{"slug":"example/hermes-project","id":123,"private":true}` in either policy
+version. Only repository names starting with `hermes-` are admitted as private;
+other private entries are denied, including omission from read-token scope.
+Omit `private` for a public repository; `false` and any other value
 are invalid. A mutation's token repository list, when present, must report the
 matching `private` flag. The authenticated target read and the required
 `token.read` list must also match `visibility` when GitHub reports it: `public`

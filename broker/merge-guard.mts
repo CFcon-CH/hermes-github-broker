@@ -1,0 +1,89 @@
+import { fail, isBotActor, positive, sameObjectFormat } from './contract.mts';
+import { MERGE_COMMITS, MERGE_PAGE } from './transport.mts';
+import { kanbanApproved } from './merge-kanban.mts';
+import type { Context } from './operations.mts';
+
+export type Data = Record<string,unknown>;
+export const data = (value:unknown):Data => (value ?? {}) as Data;
+const SONAR_APP_ID = 12526;
+const SONAR_CHECK = 'SonarCloud Code Analysis';
+const WORKFLOW = /^\.github\/workflows(?:\/|$)/i;
+const refuse = ():never => fail('target-refused');
+
+async function checkRuns(c:Context, sha:string):Promise<void> {
+  const endpoint = `/repos/${c.repo.slug}/commits/${sha}/check-runs?filter=all&per_page=${MERGE_PAGE}`;
+  const {total_count:count,check_runs:runs} = await c.http('GET',endpoint,c.token);
+  if (!positive(count) || count > MERGE_PAGE || !Array.isArray(runs) || runs.length !== count) return refuse();
+  const ids = new Set<number>();
+  let sonar = false;
+  for (const item of runs) {
+    const {id,head_sha,status,conclusion,name,app} = data(item);
+    if (!positive(id) || ids.has(id) || head_sha !== sha || status !== 'completed' || conclusion !== 'success') return refuse();
+    ids.add(id);
+    if (name === SONAR_CHECK && data(app).id === SONAR_APP_ID) sonar = true;
+  }
+  if (!sonar) refuse();
+}
+
+function checkPaths(files:unknown[]):void {
+  for (const file of files) {
+    const {filename,previous_filename:previous,status} = data(file);
+    if (typeof filename !== 'string' || WORKFLOW.test(filename)) return refuse();
+    if (status === 'renamed' && typeof previous !== 'string') return refuse();
+    if (typeof previous === 'string' && WORKFLOW.test(previous)) return refuse();
+  }
+}
+
+async function workflowsUnchanged(c:Context, item:Data, sha:string):Promise<void> {
+  const base = data(item.base).sha, count = item.changed_files;
+  if (!sameObjectFormat(base,sha) || !positive(count) || count >= 300) return refuse();
+  const repo = `/repos/${c.repo.slug}`;
+  const result = await c.http('GET',`${repo}/compare/${base}...${sha}?per_page=${MERGE_COMMITS}&page=1`,c.token);
+  const {files,commits,total_commits:total} = result;
+  if (data(result.base_commit).sha !== base || !Array.isArray(files) || files.length !== count) return refuse();
+  checkPaths(files);
+  // The aggregate diff is not enough: a later commit can revert a workflow edit.
+  // Require an entirely visible linear chain, from the compare merge base to the exact head.
+  let parent = data(result.merge_base_commit).sha;
+  if (!sameObjectFormat(parent,sha) || !positive(total) || total > MERGE_COMMITS || !Array.isArray(commits) || commits.length !== total) return refuse();
+  const seen = new Set<unknown>([parent]);
+  for (const commit of commits) {
+    const id = data(commit).sha;
+    if (!sameObjectFormat(id,sha) || seen.has(id)) return refuse();
+    seen.add(id);
+    const details = await c.http('GET',`${repo}/commits/${id}`,c.token);
+    const changed = details.files, parents = details.parents;
+    if (details.sha !== id || !Array.isArray(parents) || parents.length !== 1 || data(parents[0]).sha !== parent
+      || !Array.isArray(changed) || changed.length >= 30) return refuse();
+    checkPaths(changed);
+    parent = id;
+  }
+  if (parent !== sha) refuse();
+}
+
+async function githubApproved(c:Context, authorId:number, sha:string):Promise<boolean> {
+  const pr = c.request.prNumber;
+  const {items} = await c.http('GET',`/repos/${c.repo.slug}/pulls/${pr}/reviews?per_page=${MERGE_PAGE}`,c.token,undefined,false,true);
+  // A full page is ambiguous: there may be a later dismissal or changes request.
+  const reviews = items as unknown[]; // Transport list mode has already required an array.
+  if (reviews.length >= MERGE_PAGE) return false;
+  const verdicts = new Map<number,boolean>();
+  for (const value of reviews) {
+    const review = data(value);
+    const bot = c.identity.reviewBots!.find(candidate=>isBotActor(candidate,review.user));
+    if (!bot || bot.botId === authorId || review.state === 'COMMENTED' || review.state === 'PENDING') continue;
+    // GitHub returns reviews in chronological order. Only the latest decisive
+    // review by each configured peer can authorize the exact head under review.
+    verdicts.set(bot.botId,review.state === 'APPROVED' && review.commit_id === sha);
+  }
+  return [...verdicts.values()].includes(true);
+}
+
+export async function checkClaudeMerge(c:Context, item:Data):Promise<void> {
+  const sha = c.request.sha!;
+  await checkRuns(c,sha);
+  const author = c.identity.reviewBots!.find(bot=>isBotActor(bot,item.user));
+  if (!author) return refuse();
+  await workflowsUnchanged(c,item,sha);
+  if (!await kanbanApproved(c,author.runtime) && !await githubApproved(c,author.botId,sha)) refuse();
+}

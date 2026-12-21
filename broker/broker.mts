@@ -43,8 +43,8 @@ export async function execute(runtime:Runtime, text:string, deps:Dependencies={}
     const http=transport(deps.fetch,handler.requests??10), now=(deps.now??Date.now)();
     const labels=isVerify?Object.hasOwn(receipt!.fieldHashes,'labels'):!!request.labels;
     let auth:{token:string; target:Record<string,unknown>};
-    try {auth=await authenticateRepository(http,key,identity,repo,now,permissionsFor(operation,labels,repo.private===true,isVerify));}finally{key.fill(0);}
-    const context:Context={http,token:auth.token,target:auth.target,request,identity,repo,runtime,now,deps,permit:()=>store.permit()};
+    try {auth=await authenticateRepository(http,key,identity,repo,now,permissionsFor(operation,labels,repo.private===true,isVerify,runtime));}finally{key.fill(0);}
+    const context:Context={http,token:auth.token,target:auth.target,request,identity,repo,runtime,now,root,deps,permit:()=>store.permit()};
     if (!isVerify && !receipt) {
       const admitted=await handler.preflight(context);
       receipt={version:handler.kind==='issue'?1:2,...(handler.kind!=='issue'?{kind:handler.kind}:{}),digest:store.digest(request),operation,status:'pending',fieldHashes:store.hashFields(handler.fields(request)),...admitted} as Receipt;

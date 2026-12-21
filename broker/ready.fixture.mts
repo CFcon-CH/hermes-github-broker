@@ -26,7 +26,7 @@ if (process.platform === 'win32') {
 const { execute } = await import('./broker.mts');
 const keys = [1,2].map(() => generateKeyPairSync('rsa',{modulusLength:2048}));
 export const SHA = 'a'.repeat(40), OTHER = 'b'.repeat(40);
-export const REPO = {id:42,full_name:'demo/ready',private:false,node_id:'R_demo',default_branch:'main'};
+export const REPO = {id:42,full_name:'demo/hermes-ready',private:false,node_id:'R_demo',default_branch:'main'};
 export const HEAD = 'feature/ready';
 export const PERMS = {pull_requests:'write',contents:'write',actions:'read',checks:'read',statuses:'read'};
 const identity = (n:number) => ({appId:n,clientId:`app-${n}`,botId:n+10,botLogin:`ready-${n}[bot]`,installationId:n+20,keyRef:`key-${n}.pem`,

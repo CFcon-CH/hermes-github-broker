@@ -139,7 +139,7 @@ def prepare(tool: str, args, get_config):
         return refusal('invalid-request')
     checkout = checkout_path(args['checkout'], roots) if 'checkout' in allowed else None
     if 'checkout' in allowed and checkout is None:
-        return refusal('invalid-request')
+        return refusal('invalid-request', reason='checkout-not-allowed')
     located = broker_argv(identity, node_setting, broker_setting)
     if located is None:
         return refusal('broker-unavailable')

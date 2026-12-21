@@ -11,9 +11,9 @@ import { run as codex } from './github-codex.mts';
 stubWindowsAcl();
 type T = {after:(fn:()=>void)=>void};
 const repository = 'example/project';
-function setup(t:T, runtime:'claude'|'codex'='claude', edit?:(p:Record<string,any>)=>void) {
-  const root=brokerRoot(t,runtime,edit),api=fakeGithub(runtime),run=runtime==='claude'?claude:codex;
-  const call=(request:Record<string,unknown>)=>run(JSON.stringify({operationId:randomUUID(),repository,...request}),{root,fetch:api.fetch});
+function setup(t:T, runtime:'claude'|'codex'='claude', edit?:(p:Record<string,any>)=>void, slug=repository) {
+  const root=brokerRoot(t,runtime,edit),api=fakeGithub(runtime,undefined,slug),run=runtime==='claude'?claude:codex;
+  const call=(request:Record<string,unknown>)=>run(JSON.stringify({operationId:randomUUID(),repository:slug,...request}),{root,fetch:api.fetch});
   return {root,api,run,call,deps:{root,fetch:api.fetch}};
 }
 const tokenScope = (api:ReturnType<typeof fakeGithub>) => api.calls.filter(c=>c.url.endsWith('/access_tokens')).map(c=>c.body.permissions);
@@ -34,7 +34,8 @@ test('PR validation returns a fixed receipt cause and does not replay the mutati
   assert.equal(attempts, 1);
 });
 for (const labels of [undefined, ['test']]) test(`private PR creation reads refs (${labels ? 'with' : 'without'} labels)`, async t => {
-  const s = setup(t, 'claude', p => { p.runtimes.claude.repositories[0].private = true; });
+  const repository = 'example/hermes-project';
+  const s = setup(t,'claude',p=>Object.assign(p.runtimes.claude.repositories[0],{slug:repository,private:true}),repository);
   s.api.control.privateRepo = true;
   const operationId = randomUUID();
   const fetch: typeof globalThis.fetch = (url, init) => {

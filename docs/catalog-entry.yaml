@@ -11,7 +11,7 @@ tier: community
 category: tools
 requires_hermes: ">=1.0.4"
 docs_url: https://github.com/CFcon-CH/hermes-github-broker#readme
-version: "0.1.0"
+version: "0.2.0"
 image: "https://raw.githubusercontent.com/CFcon-CH/hermes-github-broker/<release-commit-sha>/assets/banner.png"
 screenshots: []
 readme: true
