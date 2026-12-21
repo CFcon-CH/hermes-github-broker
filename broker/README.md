@@ -410,8 +410,10 @@ latest run on its card, unfinished or failed, or on a card that is not a done,
 linked review of the expected builder) is a veto as well; neither an older
 approval nor a GitHub approval stands in for it. Once opted in, the board fails
 closed: a missing board file, a path that is not a regular file or has more than
-one hard link, and any error opening, querying or parsing the board (including
-malformed run metadata anywhere on it) refuse the merge. Only a successful query
+one hard link, and any error opening, querying or parsing the board refuse the
+merge. A single run with malformed metadata anywhere on the board, on any card and
+older than the deciding verdict included, refuses it as well; the broker checks it
+in the same statement, hence the same snapshot, as the verdict itself. Only a successful query
 without any such run is no board evidence, and only then, or without the opt-in,
 does the GitHub review route decide. Board provisioning and actual GitHub review
 submission are outside this broker change.

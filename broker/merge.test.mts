@@ -224,6 +224,10 @@ test('an opted-in board that cannot be read, queried or parsed fails closed',asy
       return db;
     }],
     ['malformed run metadata',root=>kanbanBoard(root,{runs:[[2,'review2','{not json']]})],
+    // Malformed metadata anywhere on the board vetoes, even on an older run that the ranking of the newest verdict never reaches.
+    ['older malformed run metadata on another card before a newer qualifying approval',root=>kanbanBoard(root,{metadata:'{not json',runs:[[2,'review2',verdict('approved')]]})],
+    ['older malformed run metadata by another profile before a newer qualifying approval',root=>kanbanBoard(root,{metadata:'[',profile:'claude-engineering',runs:[[2,'review2',verdict('approved')]]})],
+    ['malformed run metadata without any candidate',root=>kanbanBoard(root,{metadata:'{not json'})],
   ];
   for (const [detail,board] of unreadable) await boardDecides(t,'veto',detail,board);
 });
