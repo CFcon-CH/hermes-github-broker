@@ -20,7 +20,7 @@ const SECRET = 'ghs_syntheticReadOnly.0';
 const RUNTIMES = ['claude','codex','qwen'] as const;
 type Runtime = typeof RUNTIMES[number];
 const ENTRY = {claude, codex, qwen};
-const REPOS = [{slug:'example/project',id:55},{slug:'example/docs',id:56}];
+const REPOS = [{slug:'example/hermes-project',id:55},{slug:'example/hermes-docs',id:56}];
 const identityOf = (i:number) => ({appId:11+i,clientId:`Iv.synthetic${i}`,botId:33+i,botLogin:`synthetic${i}[bot]`,installationId:44+i,keyRef:`synthetic${i}.pem`});
 const request = (extra:Record<string,unknown>={}) => JSON.stringify({operationId:randomUUID(),operation:'token.read',...extra});
 
@@ -64,7 +64,7 @@ for (const runtime of RUNTIMES) test(`${runtime} entrypoint mints one read-only 
   assert.deepEqual(Object.keys(result).sort(),['expiresAt','ok','operation','operationId','policyRevision','repositories','runtime','token']);
   assert.equal(result.policyRevision,createHash('sha256').update(fs.readFileSync(path.join(dir,'policy.json'))).digest('hex'));
   assert.equal(result.ok,true);assert.equal(result.operation,'token.read');assert.equal(result.runtime,runtime);assert.equal(result.operationId,operationId);
-  assert.equal(result.token,SECRET);assert.deepEqual(result.repositories,['example/project','example/docs']);
+  assert.equal(result.token,SECRET);assert.deepEqual(result.repositories,REPOS.map(r=>r.slug));
   assert.equal(new Date(String(result.expiresAt)).toISOString(),result.expiresAt);
   assert.deepEqual(gh.calls.map(c=>`${c.method} ${c.url}`),['GET /app',`GET /app/installations/${44+RUNTIMES.indexOf(runtime)}`,`POST /app/installations/${44+RUNTIMES.indexOf(runtime)}/access_tokens`]);
   assert.deepEqual(gh.calls[2].body,{repository_ids:[55,56],permissions:READ_PERMISSIONS});
@@ -90,7 +90,7 @@ test('token.read is an opt-in: a runtime without it, or a version 1 policy, is r
 });
 
 test('a policy that names one repository under two slugs, or two repositories under one slug, is refused before any request',async(t)=>{
-  for (const extra of [{slug:'example/renamed',id:55},{slug:'example/project',id:57}]) {
+  for (const extra of [{slug:'example/renamed',id:55},{slug:REPOS[0].slug,id:57}]) {
     const dir=root(t,'claude',r=>{r.claude.repositories.push(extra);}), gh=github('claude');
     assert.deepEqual(await claude(request(),{root:dir,fetch:gh.fetch}),{ok:false,error:'policy-invalid'},JSON.stringify(extra));
     assert.equal(gh.calls.length,0);
@@ -98,9 +98,9 @@ test('a policy that names one repository under two slugs, or two repositories un
 });
 
 test('a policy that repeats a repository mints for it once',async(t)=>{
-  const dir=root(t,'claude',r=>{r.claude.repositories.push({slug:'example/project',id:55});}), gh=github('claude');
+  const dir=root(t,'claude',r=>{r.claude.repositories.push(REPOS[0]);}), gh=github('claude');
   const result=await claude(request(),{root:dir,fetch:gh.fetch});
-  assert.equal(result.ok,true,JSON.stringify(result));assert.deepEqual(result.repositories,['example/project','example/docs']);
+  assert.equal(result.ok,true,JSON.stringify(result));assert.deepEqual(result.repositories,REPOS.map(r=>r.slug));
   assert.deepEqual(gh.calls[2].body.repository_ids,[55,56]);
 });
 
@@ -147,7 +147,7 @@ const refusals:[string,(token:Record<string,any>)=>void][] = [
   ['a repository without its slug',token=>{delete token.repositories[1].full_name;}],
   ['a repository listed by slug only',token=>{delete token.repositories[1].id;}],
   ['a repository whose slug differs in case',token=>{token.repositories[0].full_name='Example/Project';}],
-  ['a repeated repository in place of another',token=>{token.repositories[1]={...token.repositories[0],full_name:'example/project'};}],
+  ['a repeated repository in place of another',token=>{token.repositories[1]={...token.repositories[0],full_name:REPOS[0].slug};}],
   ['a repository reported internal',token=>{token.repositories[0].visibility='internal';}],
   ['a repository reported private by visibility only',token=>{token.repositories[1].visibility='private';}],
   ['a repository without its private flag',token=>{delete token.repositories[0].private;}],

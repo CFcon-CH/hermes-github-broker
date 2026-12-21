@@ -1,21 +1,29 @@
 import { fail, isBotActor, matches, pickIds, positive, sameObjectFormat, SHA } from './contract.mts';
 import { owner, pull } from './pulls.mts';
 import type { Context, Handler } from './operations.mts';
-// pr.merge merges one open pull request at the exact head the caller names. The
-// broker evaluates no checks, reviews or rulesets: GitHub's branch rules enforce
-// them at merge time and refuse the PUT otherwise.
+import { checkClaudeMerge } from './merge-guard.mts';
+import { MERGE_COMMITS } from './transport.mts';
 const side = (value:unknown) => (value ?? {}) as Record<string, unknown>;
 // config.mts admits pr.merge only for a repository with a merge entry.
 const method = (c:Context) => c.identity.repositories.find(r => r.slug === c.repo.slug)?.merge?.method ?? fail('policy-invalid');
+function checkTarget(c:Context,item:Record<string,unknown>):void {
+  if (item.state !== 'open' || item.merged !== false || item.draft !== false || side(item.base).ref !== c.target.default_branch
+    || owner(item.head) !== c.repo.slug || side(item.head).sha !== c.request.sha || item.mergeable !== true) fail('target-refused');
+}
 export const mergeHandler: Handler = {
   kind:'pull',
+  requests:12 + MERGE_COMMITS,
   fields:() => ({}),
   async preflight(c) {
     const r = c.request, slug = c.repo.slug;
     const item = await pull(c.http, c.token, slug, r.prNumber!, 'target-refused');
-    // `mergeable` null means GitHub has not computed it yet: refuse; no receipt exists yet, so the caller may retry.
-    if (item.state !== 'open' || item.merged !== false || item.draft !== false || side(item.base).ref !== c.target.default_branch
-      || owner(item.head) !== slug || side(item.head).sha !== r.sha || item.mergeable !== true) fail('target-refused');
+    checkTarget(c,item);
+    if (c.runtime === 'claude') {
+      await checkClaudeMerge(c,item);
+      const current = await pull(c.http,c.token,slug,r.prNumber!,'target-refused');
+      checkTarget(c,current);
+      if (current.id !== item.id || side(current.base).sha !== side(item.base).sha) fail('target-refused');
+    }
     return {prNumber:r.prNumber, targetId:item.id as number, sha:r.sha};
   },
   async mutate(c, _receipt, save) {

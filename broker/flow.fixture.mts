@@ -86,7 +86,7 @@ export const MERGED = 'b'.repeat(40);
  * branch reads, and `pullRefs` overrides refs/pull/<n>/head (null: 404). The
  * deletion itself is a git push, outside this API.
  */
-export function fakeGithub(selected:'claude'|'codex', refs:(branch:string)=>string|undefined=()=>undefined) {
+export function fakeGithub(selected:'claude'|'codex', refs:(branch:string)=>string|undefined=()=>undefined, repository='example/project') {
   const bot=BOTS[selected==='claude'?0:1], appId=selected==='claude'?11:12, installationId=selected==='claude'?44:45;
   const calls:Call[]=[], all={actions:'write',checks:'read',contents:'write',issues:'write',metadata:'read',pull_requests:'write',statuses:'read',workflows:'write'};
   const control={privateRepo:false,extraScope:false,wrongAuthor:false,dropLabels:false,runStatus:'completed',attemptAfter:2,conclusion:'cancelled',actorId:bot.id,
@@ -95,12 +95,13 @@ export function fakeGithub(selected:'claude'|'codex', refs:(branch:string)=>stri
   const user={id:bot.id,login:bot.login,type:'Bot'};
   const pulls=new Map<number,any>(), comments=new Map<number,any>(), issues=new Map<number,any>();
   const tokens=new Set<string>();
-  const run={id:9001,run_attempt:1,status:'completed',conclusion:'failure',repository:{id:55,full_name:'example/project'},triggering_actor:{id:1,login:'someone',type:'User'}};
+  const run={id:9001,run_attempt:1,status:'completed',conclusion:'failure',repository:{id:55,full_name:repository},triggering_actor:{id:1,login:'someone',type:'User'}};
   const json=(value:unknown,status=200)=>new Response(JSON.stringify(value),{status});
+  const prefix=`/repos/${repository}`;
   const fetcher:typeof fetch=async(url,init)=>{
-    const u=new URL(String(url)),endpoint=u.pathname,method=init?.method??'GET',body=init?.body?JSON.parse(String(init.body)):undefined;
+    const u=new URL(String(url)),endpoint=u.pathname.replace(`${prefix}/`,'/repos/example/project/'),method=init?.method??'GET',body=init?.body?JSON.parse(String(init.body)):undefined;
     const auth=(init?.headers as Record<string,string>).Authorization.slice(7);
-    calls.push({method,url:endpoint,query:u.search,body,auth});assert.equal(u.origin,'https://api.github.com');
+    calls.push({method,url:u.pathname,query:u.search,body,auth});assert.equal(u.origin,'https://api.github.com');
     if (endpoint==='/app') {
       const [a,b,c]=auth.split('.');assert.equal(verify('RSA-SHA256',Buffer.from(`${a}.${b}`),pair.publicKey,Buffer.from(c,'base64url')),true);
       return json({id:appId,client_id:`Iv.synthetic${appId-11}`,slug:bot.login.slice(0,-5),permissions:all});
@@ -109,12 +110,12 @@ export function fakeGithub(selected:'claude'|'codex', refs:(branch:string)=>stri
     if (endpoint.endsWith('/access_tokens')) {
       const token=control.privateRepo ? `${TOKEN}-${tokens.size}` : TOKEN;
       tokens.add(token);
-      return json({token,expires_at:new Date(Date.now()+600000).toISOString(),permissions:{...body.permissions,metadata:'read',...(control.extraScope?{workflows:'write'}:{})},repository_selection:'selected',repositories:[{id:55,full_name:'example/project',private:control.privateRepo}]});
+      return json({token,expires_at:new Date(Date.now()+600000).toISOString(),permissions:{...body.permissions,metadata:'read',...(control.extraScope?{workflows:'write'}:{})},repository_selection:'selected',repositories:[{id:55,full_name:repository,private:control.privateRepo}]});
     }
     assert(tokens.has(auth));
     if (endpoint.startsWith('/users/')) return json(user);
     const repo='/repos/example/project';
-    if (endpoint===repo) return json({id:55,full_name:'example/project',private:control.privateRepo,default_branch:'main'});
+    if (u.pathname===prefix) return json({id:55,full_name:repository,private:control.privateRepo,default_branch:'main'});
     const ref=/^\/repos\/example\/project\/git\/ref\/heads\/(.+)$/.exec(endpoint);
     if (ref) { const sha=refs(ref[1]); return sha?json({ref:`refs/heads/${ref[1]}`,object:{type:'commit',sha}}):json({message:'Not Found'},404); }
     if (endpoint===`${repo}/pulls` && method==='GET') {
@@ -127,11 +128,11 @@ export function fakeGithub(selected:'claude'|'codex', refs:(branch:string)=>stri
     const branch=/^\/repos\/example\/project\/branches\/(.+)$/.exec(endpoint);
     if (branch) { const sha=refs(branch[1]); return sha?json({name:branch[1],protected:control.protectedBranch,commit:{sha}}):json({message:'Not Found'},404); }
     if (endpoint===`${repo}/pulls` && method==='POST') {
-      const pr={id:7100+pulls.size,number:70+pulls.size,title:body.title,body:body.body??null,state:'open',draft:body.draft??false,labels:[],base:{ref:body.base,repo:{full_name:'example/project'}},head:{ref:body.head,repo:{full_name:'example/project'}},user:control.wrongAuthor?{id:999,login:'someone',type:'User'}:user};
+      const pr={id:7100+pulls.size,number:70+pulls.size,title:body.title,body:body.body??null,state:'open',draft:body.draft??false,labels:[],base:{ref:body.base,repo:{full_name:repository}},head:{ref:body.head,repo:{full_name:repository}},user:control.wrongAuthor?{id:999,login:'someone',type:'User'}:user};
       pulls.set(pr.number,pr);return json(pr,201);
     }
     if (endpoint===`${repo}/issues` && method==='POST') {
-      const issue={...body,id:7001,number:17,user,repository_url:`https://api.github.com${repo}`};
+      const issue={...body,id:7001,number:17,user,repository_url:`https://api.github.com${prefix}`};
       issues.set(issue.number,issue);return json(issue,201);
     }
     const merge=/^\/repos\/example\/project\/pulls\/(\d+)\/merge$/.exec(endpoint);
@@ -157,7 +158,7 @@ export function fakeGithub(selected:'claude'|'codex', refs:(branch:string)=>stri
       return json(pr);
     }
     const comment=/^\/repos\/example\/project\/issues\/(\d+)\/comments$/.exec(endpoint);
-    if (comment) { const c={id:8100+comments.size,body:body.body,issue_url:`https://api.github.com${repo}/issues/${comment[1]}`,user};comments.set(c.id,c);return json(c,201); }
+    if (comment) { const c={id:8100+comments.size,body:body.body,issue_url:`https://api.github.com${prefix}/issues/${comment[1]}`,user};comments.set(c.id,c);return json(c,201); }
     const read=/^\/repos\/example\/project\/issues\/comments\/(\d+)$/.exec(endpoint);
     if (read) return json(comments.get(Number(read[1])));
     if (endpoint===`${repo}/actions/runs/9001`) return json({...run,status:control.runStatus});
@@ -165,5 +166,5 @@ export function fakeGithub(selected:'claude'|'codex', refs:(branch:string)=>stri
     if (endpoint.endsWith('/actions/runs/9001/cancel')) { Object.assign(run,{status:'completed',conclusion:control.conclusion});return new Response(null,{status:202}); }
     return json({message:'Not Found'},404);
   };
-  return {fetch:enforcePrivatePermissions(fetcher,'example/project',()=>control.privateRepo),calls,control,pulls,comments,run,mutations:()=>calls.filter(c=>c.method!=='GET'&&!c.url.endsWith('/access_tokens'))};
+  return {fetch:enforcePrivatePermissions(fetcher,repository,()=>control.privateRepo),calls,control,pulls,comments,run,mutations:()=>calls.filter(c=>c.method!=='GET'&&!c.url.endsWith('/access_tokens'))};
 }

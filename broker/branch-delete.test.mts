@@ -13,9 +13,9 @@ import { answering, isolateProcess } from './git-push.fixture.mts';
 import { BRANCH, HEAD, NEWER, repository, setup } from './branch-delete.fixture.mts';
 stubWindowsAcl();
 isolateProcess();
-test('branch.delete requests exactly contents:write and only branch.delete and pr.ready declare request limits',()=>{
+test('branch.delete requests exactly contents:write and request budgets stay operation-specific',()=>{
   assert.deepEqual(permissionsFor('branch.delete',false),{contents:'write'});
-  assert.deepEqual(Object.entries(HANDLERS).filter(([,h])=>h.requests!==undefined).map(([o,h])=>[o,h.requests]),[['branch.delete',11],['pr.ready',13]]);
+  assert.deepEqual(Object.entries(HANDLERS).filter(([,h])=>h.requests).map(([op,h])=>[op,h.requests]),[['pr.merge',22],['branch.delete',11],['pr.ready',13]]);
 });
 test('the deletion is one leased delete refspec and nothing else',()=>{
   const args=pushArgs('!helper','https://github.com/example/project.git',`:refs/heads/${BRANCH}`,`refs/heads/${BRANCH}:${HEAD}`);
@@ -116,7 +116,7 @@ test('an unlisted branch.delete or a version 1 policy refuses before any network
 test('another operation keeps the default limit and refuses its eleventh request',async t=>{
   const s=await setup(t,'claude',p=>{for (const r of Object.values(p.runtimes) as any[]) r.repositories[0].merge={method:'rebase'};},{});
   s.api.pulls.set(80,{...s.api.pulls.get(80),state:'open',draft:false,mergeable:true});
-  const padded={...mergeHandler,async preflight(c:any){ for (let i=0;i<5;i++) await c.http('GET',`/repos/${repository}`,c.token);return mergeHandler.preflight(c); }};
+  const padded={...mergeHandler,requests:undefined,async preflight(c:any){ for (let i=0;i<5;i++) await c.http('GET',`/repos/${repository}`,c.token);return mergeHandler.preflight(c); }};
   HANDLERS['pr.merge']=padded;t.after(()=>{HANDLERS['pr.merge']=mergeHandler;});
   const result=await s.send({operationId:randomUUID(),operation:'pr.merge',prNumber:80,sha:HEAD});
   assert.equal(result.error,'transport-failed');assert.equal(s.api.calls.length,10);

@@ -422,7 +422,9 @@ def test_a_checkout_outside_the_roots_is_refused_before_any_filesystem_access(co
         raise AssertionError('filesystem access')
     monkeypatch.setattr(os.path, 'realpath', resolve)
     for checkout in (roots.outside, roots.root / '..' / 'outside'):
-        assert push(config, broker, checkout, [str(roots.root)])['error'] == 'invalid-request'
+        assert push(config, broker, checkout, [str(roots.root)]) == {
+            'ok': False, 'error': 'invalid-request', 'reason': 'checkout-not-allowed',
+        }
     assert child.calls == []
 
 

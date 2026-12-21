@@ -3,7 +3,8 @@ import test from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { MERGED, brokerRoot, fakeGithub, stubWindowsAcl } from './flow.fixture.mts';
+import { DatabaseSync } from 'node:sqlite';
+import { BOTS, MERGED, brokerRoot, fakeGithub, stubWindowsAcl } from './flow.fixture.mts';
 import { permissionsFor } from './operations.mts';
 import { mergeHandler } from './merge.mts';
 import { ReceiptStore } from './receipt.mts';
@@ -12,20 +13,183 @@ import { run as codex } from './github-codex.mts';
 stubWindowsAcl();
 type T = {after:(fn:()=>void)=>void};
 const repository = 'example/project', HEAD = 'a'.repeat(40);
+const actor = (i:number) => ({...BOTS[i],type:'Bot'});
+const snapshot = (sha:string) => ({checks:{total_count:2,check_runs:[
+  {id:1,head_sha:sha,name:'SonarCloud Code Analysis',app:{id:12526},status:'completed',conclusion:'success'},
+  {id:2,head_sha:sha,name:'CI',app:{id:15368},status:'completed',conclusion:'success'},
+] as unknown[]}, files:[{filename:'src/widget.mts',status:'added'}] as unknown[],
+reviews:[{user:actor(1),state:'APPROVED',commit_id:sha}] as unknown[]});
+const baseSHA = (sha:string) => 'c'.repeat(sha.length);
 const withMerge = (method:string) => (p:Record<string,any>) => { for (const r of Object.values(p.runtimes) as any[]) r.repositories[0].merge = {method}; };
 function setup(t:T, runtime:'claude'|'codex'='claude', edit:(p:Record<string,any>)=>void=withMerge('rebase'), pr:Record<string,unknown>={}) {
   const root=brokerRoot(t,runtime,edit), api=fakeGithub(runtime), run=runtime==='claude'?claude:codex;
   api.pulls.set(80,{id:8000,number:80,state:'open',merged:false,draft:false,mergeable:true,merge_commit_sha:null,merged_by:null,
-    base:{ref:'main',repo:{full_name:repository}},head:{ref:'feat/m',sha:HEAD,repo:{full_name:repository}},...pr});
-  const send=(request:Record<string,unknown>)=>run(JSON.stringify({repository,...request}),{root,fetch:api.fetch});
+    changed_files:1,user:actor(0),base:{ref:'main',sha:baseSHA(HEAD),repo:{full_name:repository}},head:{ref:'feat/m',sha:HEAD,repo:{full_name:repository}},...pr});
+  const sha=api.pulls.get(80).head?.sha ?? HEAD, evidence=snapshot(sha);
+  const base=baseSHA(sha);
+  const compare:Record<string,unknown>={base_commit:{sha:base},merge_base_commit:{sha:base},total_commits:1,commits:[{sha}]};
+  const details:Record<string,unknown>={sha,parents:[{sha:base}],files:[{filename:'src/widget.mts',status:'added'}]};
+  const commits = new Map<string,Record<string,unknown>>([[sha,details]]);
+  const responses = {compare, details, commits, afterReviews:()=>{}};
+  const fetcher:typeof fetch=(url,init)=>{
+    const endpoint=new URL(String(url));
+    if (endpoint.pathname.endsWith(`/commits/${sha}/check-runs`) && endpoint.search==='?filter=all&per_page=100') return Promise.resolve(Response.json(evidence.checks));
+    if (endpoint.pathname.endsWith(`/compare/${base}...${sha}`) && endpoint.search==='?per_page=10&page=1') return Promise.resolve(Response.json({...compare,files:evidence.files}));
+    const commit=commits.get(endpoint.pathname.split('/').at(-1)!);
+    if (endpoint.pathname.startsWith(`/repos/${repository}/commits/`) && commit && !endpoint.search) return Promise.resolve(Response.json(commit));
+    if (endpoint.pathname.endsWith('/pulls/80/reviews') && endpoint.search==='?per_page=100') {
+      responses.afterReviews();
+      return Promise.resolve(Response.json(evidence.reviews));
+    }
+    return api.fetch(url,init);
+  };
+  const send=(request:Record<string,unknown>)=>run(JSON.stringify({repository,...request}),{root,fetch:fetcher});
   const merge=(operationId=randomUUID(),sha=HEAD)=>send({operationId,operation:'pr.merge',prNumber:80,sha});
   const verify=(operationId:string)=>send({operationId,operation:'verify'});
   const puts=()=>api.calls.filter(c=>c.method==='PUT');
   const receipts=()=>fs.readdirSync(path.join(root,'receipts'));
-  return {root,api,send,merge,verify,puts,receipts};
+  return {root,api,evidence,responses,send,merge,verify,puts,receipts};
 }
 test('pr.merge requests exactly contents:write',()=>{
   assert.deepEqual(permissionsFor('pr.merge',false),{contents:'write'});
+});
+test('Claude refuses a red exact-head check before sending a merge or writing a receipt',async t=>{
+  const s=setup(t);
+  (s.evidence.checks.check_runs[1] as {conclusion:string}).conclusion='failure';
+  const result=await s.merge();
+  assert.equal(result.error,'target-refused');
+  assert.equal(s.puts().length,0);
+  assert.deepEqual(s.receipts(),[]);
+});
+const withKanban = (p:Record<string,any>) => { p.runtimes.claude.repositories[0].merge = {method:'rebase',kanban:true}; };
+function kanbanBoard(root:string, {linked=true,reviewStatus='done',profile='codex-engineering-qa',head=HEAD}={}) {
+  const file=path.resolve(root,'..','kanban.db');
+  const db=new DatabaseSync(file);
+  db.exec(`PRAGMA journal_mode=WAL;
+    CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT, assignee TEXT);
+    CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
+    CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT, outcome TEXT, profile TEXT, metadata TEXT);
+    INSERT INTO tasks VALUES ('builder','done','claude-engineering');`);
+  db.prepare('INSERT INTO tasks VALUES (?,?,?)').run('review',reviewStatus,profile);
+  if (linked) db.exec("INSERT INTO task_links VALUES ('builder','review')");
+  db.prepare('INSERT INTO task_runs VALUES (?,?,?,?,?,?)').run(1,'review','done','completed',profile,
+    JSON.stringify({review_outcome:'approved',mergeReview:{repository,prNumber:80,sha:head}}));
+  return db;
+}
+test('Claude admits a linked done cross-review card recorded on the configured local board without GitHub approval',async t=>{
+  const s=setup(t,'claude',withKanban);
+  s.evidence.reviews=[];
+  const db=kanbanBoard(s.root);
+  try { assert.equal((await s.merge()).ok,true); }
+  finally { db.close(); }
+  assert.equal(s.puts().length,1);
+});
+async function noMerge(s:ReturnType<typeof setup>, detail:string) {
+  const result=await s.merge();
+  assert.equal(result.error,'target-refused',`${detail}: ${JSON.stringify(result)}`);
+  assert.equal(s.puts().length,0);
+  assert.deepEqual(s.receipts(),[]);
+}
+test('Claude refuses incomplete, duplicate, foreign, pending and untrusted Sonar check inventories',async t=>{
+  for (const check of [null,{id:2},{head_sha:'d'.repeat(40)},{status:'in_progress'},{name:'Different check'},{app:{id:1}}]) {
+    const s=setup(t);
+    s.evidence.checks.check_runs[0]=check===null?null:{...(s.evidence.checks.check_runs[0] as object),...check};
+    await noMerge(s,JSON.stringify(check));
+  }
+  for (const checks of [{total_count:0},{total_count:101},{total_count:3},{check_runs:null}]) {
+    const s=setup(t);
+    Object.assign(s.evidence.checks,checks);
+    await noMerge(s,JSON.stringify(checks));
+  }
+});
+test('Claude refuses workflow deltas, invalid rename evidence, and incomplete exact-base comparisons',async t=>{
+  for (const files of [null,[],[null],[{filename:'.github/workflows/ci.yml',status:'added'}],
+    [{filename:'.GITHUB/Workflows/ci.yml',status:'removed'}],
+    [{filename:'src/moved.yml',status:'renamed',previous_filename:'.github/workflows/ci.yml'}],
+    [{filename:'src/moved.yml',status:'renamed'}]]) {
+    const s=setup(t);
+    Object.assign(s.evidence,{files});
+    await noMerge(s,JSON.stringify(files));
+  }
+  for (const pr of [{changed_files:0},{changed_files:300},{base:{ref:'main',sha:'not-an-object-id'}}]) await noMerge(setup(t,'claude',withMerge('rebase'),pr),JSON.stringify(pr));
+  const wrongBase=setup(t);
+  wrongBase.responses.compare.base_commit={sha:'e'.repeat(40)};
+  await noMerge(wrongBase,'wrong comparison base');
+});
+test('Claude requires a current, exact-head GitHub approval from a known peer',async t=>{
+  const approval={user:actor(1),state:'APPROVED',commit_id:HEAD};
+  for (const reviews of [[],Array.from({length:100},()=>approval),[{...approval,user:actor(0)}],
+    [{...approval,user:{...actor(1),type:'User'}}],[{...approval,commit_id:'d'.repeat(40)}],
+    [approval,{...approval,state:'DISMISSED'}],[approval,{...approval,state:'CHANGES_REQUESTED'}]]) {
+    const s=setup(t);
+    s.evidence.reviews=reviews;
+    await noMerge(s,JSON.stringify(reviews.slice(0,2)));
+  }
+  const foreign=setup(t);
+  foreign.api.pulls.get(80).user={...actor(0),type:'User'};
+  await noMerge(foreign,'unknown author');
+  const green=setup(t);
+  green.evidence.reviews.push(null,{...approval,state:'COMMENTED'},{...approval,state:'PENDING'});
+  green.evidence.files=[{filename:'src/new.yml',status:'renamed',previous_filename:'src/old.yml'}];
+  assert.equal((await green.merge()).ok,true);
+});
+test('Claude refuses a workflow edit even when a later commit reverts it',async t=>{
+  const first='e'.repeat(40);
+  for (const workflow of [true,false]) {
+    const s=setup(t);
+    Object.assign(s.responses.compare,{total_commits:2,commits:[{sha:first},{sha:HEAD}]});
+    s.responses.details.parents=[{sha:first}];
+    s.responses.commits.set(first,{sha:first,parents:[{sha:baseSHA(HEAD)}],files:workflow?[{filename:'.github/workflows/reverted.yml',status:'added'}]:[]});
+    if (workflow) await noMerge(s,'workflow change in inspected history');
+    else assert.equal((await s.merge()).ok,true);
+  }
+});
+test('Claude refuses uncertain or nonlinear incoming commit history',async t=>{
+  for (const edit of [{merge_base_commit:null},{total_commits:0},{total_commits:11},{commits:null},{commits:[]},
+    {commits:[null]},{commits:[{sha:baseSHA(HEAD)}]}]) {
+    const s=setup(t);
+    Object.assign(s.responses.compare,edit);
+    await noMerge(s,JSON.stringify(edit));
+  }
+  for (const edit of [{sha:'e'.repeat(40)},{parents:null},{parents:[{sha:baseSHA(HEAD)},{sha:'e'.repeat(40)}]},
+    {parents:[{sha:'e'.repeat(40)}]},{files:null},{files:Array(30).fill({filename:'src/x',status:'added'})}]) {
+    const s=setup(t);
+    Object.assign(s.responses.details,edit);
+    await noMerge(s,JSON.stringify(edit));
+  }
+  const s=setup(t), wrongEnd='e'.repeat(40);
+  s.responses.compare.commits=[{sha:wrongEnd}];
+  s.responses.commits.set(wrongEnd,{...s.responses.details,sha:wrongEnd});
+  await noMerge(s,'unbound endpoint');
+});
+test('a missing, unrelated, stale, unfinished or self-reviewed Kanban card is not authority',async t=>{
+  for (const card of [{linked:false},{reviewStatus:'running'},{profile:'claude-engineering'},{head:'d'.repeat(40)}]) {
+    const s=setup(t,'claude',withKanban);
+    s.evidence.reviews=[];
+    const db=kanbanBoard(s.root,card);
+    try { await noMerge(s,JSON.stringify(card)); }
+    finally { db.close(); }
+  }
+  const absent=setup(t,'claude',withKanban);
+  absent.evidence.reviews=[];
+  await noMerge(absent,'no board');
+  fs.mkdirSync(path.resolve(absent.root,'..','kanban.db'));
+  await noMerge(absent,'board path is not a file');
+  const linked=setup(t,'claude',withKanban);
+  linked.evidence.reviews=[];
+  const db=kanbanBoard(linked.root);
+  try {
+    const file=path.resolve(linked.root,'..','kanban.db');
+    fs.linkSync(file,`${file}.hardlink`);
+    await noMerge(linked,'board path has multiple hardlinks');
+  } finally { db.close(); }
+});
+test('Claude refreshes the PR after evidence reads and refuses drafted or moved targets',async t=>{
+  for (const change of [{draft:true},{id:8001},{base:{ref:'main',sha:'e'.repeat(40)}}]) {
+    const s=setup(t);
+    s.responses.afterReviews=()=>Object.assign(s.api.pulls.get(80),change);
+    await noMerge(s,JSON.stringify(change));
+  }
 });
 for (const [runtime,method] of [['claude','rebase'],['codex','squash']] as const) test(`${runtime} pr.merge merges at the head with the policy method, verifies and never replays`,async t=>{
   const s=setup(t,runtime,withMerge(method)), operationId=randomUUID();
@@ -33,13 +197,14 @@ for (const [runtime,method] of [['claude','rebase'],['codex','squash']] as const
   assert.equal(result.ok,true,JSON.stringify(result));assert.equal(result.operation,'pr.merge');assert.equal(result.status,'verified');
   assert.equal(result.prNumber,80);assert.equal(result.targetId,8000);assert.equal(result.mergeSha,MERGED);assert.equal(result.attribution,'bot-actor');
   assert.deepEqual(s.puts().map(c=>[c.url,c.body]),[['/repos/example/project/pulls/80/merge',{sha:HEAD,merge_method:method}]]);
-  assert.deepEqual(s.api.calls.filter(c=>c.url.endsWith('/access_tokens')).map(c=>c.body.permissions),[{contents:'write'}]);
+  const scopes=runtime==='claude'?{contents:'write',pull_requests:'read',checks:'read'}:{contents:'write'};
+  assert.deepEqual(s.api.calls.filter(c=>c.url.endsWith('/access_tokens')).map(c=>c.body.permissions),[scopes]);
   assert.deepEqual(s.api.mutations().map(c=>c.method),['PUT']);
   assert.equal((await s.merge(operationId)).ok,true);assert.equal((await s.verify(operationId)).ok,true);
   assert.equal(s.puts().length,1);
 });
 const HEAD256 = 'a'.repeat(64), MERGED256 = 'b'.repeat(64);
-const pull256 = {head:{ref:'feat/m',sha:HEAD256,repo:{full_name:repository}}};
+const pull256 = {head:{ref:'feat/m',sha:HEAD256,repo:{full_name:repository}},base:{ref:'main',sha:baseSHA(HEAD256),repo:{full_name:repository}}};
 test('pr.merge binds and verifies SHA-256 object IDs',async t=>{
   const s=setup(t,'claude',withMerge('rebase'),pull256), id=randomUUID();
   s.api.control.mergeSha=MERGED256;

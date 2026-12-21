@@ -6,17 +6,19 @@ import type { PolicyOperation, ReadRequest, Request, Runtime } from './contract.
 import { readProtected } from './key-access.mts';
 /** A repository's opt-in to pr.merge: the one merge method the broker sends. */
 const MERGE_METHODS = ['rebase','squash','merge'] as const;
-export type MergePolicy = {method:typeof MERGE_METHODS[number]};
+export type MergePolicy = {method:typeof MERGE_METHODS[number]; kanban?:true};
 export type RepositoryPolicy = {slug:string; id:number; private?:true; moduleLabels?:string[]; merge?:MergePolicy; ready?:{workflowId:number}; tag?:{pattern:'semver'}};
 export type Identity = { appId:number; clientId:string; botId:number; botLogin:string; installationId:number; keyRef:string; operations:PolicyOperation[]; repositories:RepositoryPolicy[];
-  allowedAuthorBotIds?:number[]; authorEmails?:string[] };
+  allowedAuthorBotIds?:number[]; authorEmails?:string[]; reviewBots?:ReviewBot[] };
+export type ReviewBot = {runtime:Runtime; botId:number; botLogin:string};
 export function canonicalRoot(): string {
   try { return path.join(os.userInfo().homedir, '.hermes', 'github-broker'); }
   catch { return fail('policy-disabled'); }
 }
 function validMerge(value: unknown): boolean {
-  const m = object(value); exact(m, ['method']);
-  return typeof m.method === 'string' && (MERGE_METHODS as readonly string[]).includes(m.method);
+  const m = object(value); exact(m, ['method','kanban']);
+  return typeof m.method === 'string' && (MERGE_METHODS as readonly string[]).includes(m.method)
+    && (!Object.hasOwn(m,'kanban') || m.kanban === true);
 }
 function validReady(value: unknown): boolean {
   const ready = object(value); exact(ready, ['workflowId']);
@@ -66,13 +68,18 @@ export function validatePolicy(value: unknown, runtime: Runtime, request: Reques
     const selected = runtimes[runtime] as Identity | undefined;
     if (!selected) fail('policy-invalid');
     const authors = (selected.allowedAuthorBotIds ?? [selected.botId]).map(id => values.find(o => o.botId === id)!);
-    const result = {...selected, authorEmails: authors.map(o => noreply(o.botId, o.botLogin).toLowerCase())};
-    // Version 1 admits no token.read in operations, so the listing alone is its opt-in.
-    if (request.operation === 'token.read') return selected.operations.includes('token.read') ? result : fail('policy-invalid');
-    const entry = selected.repositories.find(r => r.slug === request.repository);
+    // Keep unrelated public entries usable when an older policy still lists a non-Hermes private repo.
+    // Never pass an empty repository ID set to the installation-token endpoint.
+    const repositories = selected.repositories.filter(r => r.private !== true || /^[^/]+\/hermes-/i.test(r.slug));
+    const result = {...selected, repositories, authorEmails: authors.map(o => noreply(o.botId, o.botLogin).toLowerCase())};
+    if (request.operation === 'token.read') return repositories.length && selected.operations.includes('token.read') ? result : fail('policy-invalid');
+    const entry = repositories.find(r => r.slug === request.repository);
     if (!entry) fail('policy-invalid');
     if (request.operation === 'identity' ? !v2 : request.operation !== 'verify' && !selected.operations.includes(request.operation)) fail('policy-invalid');
     if (request.operation === 'pr.merge' && !entry.merge) fail('policy-invalid');
+    if (runtime === 'claude' && request.operation === 'pr.merge') {
+      result.reviewBots = (Object.entries(runtimes) as [Runtime,Identity][]).map(([runtime,{botId,botLogin}])=>({runtime,botId,botLogin}));
+    }
     if (request.operation === 'tag.create' && !entry.tag) fail('policy-invalid');
     if (request.operation === 'pr.ready' && (!entry.ready || selected.repositories.filter(r => r.slug === entry.slug).length !== 1)) fail('policy-invalid');
     return result;

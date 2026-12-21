@@ -32,6 +32,7 @@ flowchart LR
 `broker.mts` runs one flow for every operation: policy, admission, key,
 authentication with the exact permission set from `operations.mts`, then the
 operation's handler for preflight, mutation, known IDs, readback and public IDs.
+Claude `pr.merge` admission uses `pull_requests: read` and `checks: read`.
 Private `pr.merge` adds `pull_requests: read` for admission and readback,
 including standalone `verify`. Private `branch.delete` adds it for admission
 only: standalone `verify` reads the branch ref. The separate Git credential
@@ -62,12 +63,16 @@ detail on its `outcome-unknown`. When the mutation step fails, `broker.mts` keep
 `outcome-unknown` and adds `cause`: `receipt-write` if a receipt write failed,
 otherwise the inner error's detail, refusal reason or code (`causeOf` in
 `contract.mts`), and `other` for a non-broker exception.
-`merge.mts` checks the pull request once (open, unmerged, not a draft, default-branch
+`merge.mts` checks the pull request (open, unmerged, not a draft, default-branch
 base, same-repository head at the request SHA, `mergeable` true), marks the
 receipt known before its one `PUT .../pulls/{n}/merge`, so a lost answer is
 settled by readback and never by a second PUT, and reads back `merged` by the
-bot at the receipt SHA. It evaluates no checks, reviews or rulesets: GitHub's
-branch rules enforce them at merge time.
+bot at the receipt SHA. For Claude, `merge-guard.mts` validates exact-head check
+runs, workflow-free linear history and exact-head independent review; then the
+handler re-reads the PR before issuing the single head-bound PUT. `merge-kanban.mts`
+can read a linked, completed review from the opted-in local default board without
+trusting request fields or comments. GitHub's branch rules remain the atomic
+provider-side gate.
 `ready.mts` binds an open same-repository draft to its head and base, selects
 the latest matching run of the opted-in `pull_request` workflow and requires a
 successful run with an exact PR association. The operation's token reads both

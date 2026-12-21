@@ -7,7 +7,7 @@ import { enforcePrivatePermissions } from './private-permissions.fixture.mts';
 import { ReceiptStore } from './receipt.mts';
 
 stubWindowsAcl();
-export const repository = 'example/project', tag = 'v2.4.0-rc.1', ref = `refs/tags/${tag}`;
+export const repository = 'example/hermes-project', tag = 'v2.4.0-rc.1', ref = `refs/tags/${tag}`;
 const repo = `/repos/${repository}`;
 export function tagFlow(t:TestContext, {size=40, privateRepo=false, operation=true, optIn=true, policy={pattern:'semver'}}:{
   size?:number; privateRepo?:boolean; operation?:boolean; optIn?:boolean; policy?:unknown;
@@ -16,10 +16,11 @@ export function tagFlow(t:TestContext, {size=40, privateRepo=false, operation=tr
   const root = brokerRoot(t,'codex',p=>{
     const runtime = p.runtimes.codex;
     if (operation) runtime.operations.push('tag.create');
+    runtime.repositories[0].slug = repository;
     if (optIn) runtime.repositories[0].tag = policy;
     if (privateRepo) runtime.repositories[0].private = true;
   });
-  const api = fakeGithub('codex',()=>tip);
+  const api = fakeGithub('codex',()=>tip,repository);
   api.control.privateRepo = privateRepo;
   const refAnswer = {ref,object:{type:'commit',sha}};
   const state = {defaultBranch:'main' as unknown,head:{ref:'refs/heads/main',object:{type:'commit',sha:tip}} as unknown,
