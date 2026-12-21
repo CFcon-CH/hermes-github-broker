@@ -70,26 +70,27 @@ test('Claude refuses a red exact-head check before sending a merge or writing a 
   assert.deepEqual(s.receipts(),[]);
 });
 const withKanban = (p:Record<string,any>) => { p.runtimes.claude.repositories[0].merge = {method:'rebase',kanban:true}; };
-const verdict = (review_outcome?:string, sha=HEAD) => JSON.stringify({review_outcome,mergeReview:{repository,prNumber:80,sha}});
-type Run = readonly [id:number, card:string, metadata:string|null, extra?:{linked?:boolean,profile?:string}];
+const verdict = (review_outcome?:unknown, sha=HEAD) => JSON.stringify({review_outcome,mergeReview:{repository,prNumber:80,sha}});
+type Run = readonly [id:number, card:string, metadata:string|null, extra?:{linked?:boolean,profile?:string,status?:string}];
 function kanbanBoard(root:string, {linked=true,reviewStatus='done',profile='codex-engineering-qa',head=HEAD,runStatus='done',outcome='completed',
-  metadata=verdict('approved',head),runs=[] as readonly Run[]}={}) {
+  metadata=verdict('approved',head),builder='claude-engineering',runs=[] as readonly Run[]}={}) {
   const file=path.resolve(root,'..','kanban.db');
   const db=new DatabaseSync(file);
   db.exec(`PRAGMA journal_mode=WAL;
     CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT, assignee TEXT);
     CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
-    CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT, outcome TEXT, profile TEXT, metadata TEXT);
-    INSERT INTO tasks VALUES ('builder','done','claude-engineering');`);
+    CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT, outcome TEXT, profile TEXT, metadata TEXT);`);
   const card=db.prepare('INSERT OR IGNORE INTO tasks VALUES (?,?,?)'), link=db.prepare('INSERT INTO task_links VALUES (?,?)');
   const run=db.prepare('INSERT INTO task_runs VALUES (?,?,?,?,?,?)');
+  card.run('builder','done',builder);
   card.run('review',reviewStatus,profile);
   if (linked) link.run('builder','review');
   run.run(1,'review',runStatus,outcome,profile,metadata);
-  // Further finished runs on done review cards, by default by the configured reviewer on a linked card.
-  for (const [id,task,data,{linked=true,profile='codex-engineering-qa'}={}] of runs) {
-    if (card.run(task,'done',profile).changes && linked) link.run('builder',task);
-    run.run(id,task,'done','completed',profile,data);
+  // Further runs, by default finished ones on done review cards by the configured reviewer on a linked card; a status
+  // other than 'done' leaves both the new card and the run unfinished.
+  for (const [id,task,data,{linked=true,profile='codex-engineering-qa',status='done'}={}] of runs) {
+    if (card.run(task,status,profile).changes && linked) link.run('builder',task);
+    run.run(id,task,status,status==='done'?'completed':null,profile,data);
   }
   return db;
 }
@@ -181,7 +182,7 @@ test('Claude refuses uncertain or nonlinear incoming commit history',async t=>{
   await noMerge(s,'unbound endpoint');
 });
 test('a missing, unrelated, stale, unfinished or self-reviewed Kanban card is not authority',async t=>{
-  for (const card of [{linked:false},{reviewStatus:'running'},{profile:'claude-engineering'},{head:'d'.repeat(40)},
+  for (const card of [{linked:false},{builder:'codex-engineering-qa'},{reviewStatus:'running'},{profile:'claude-engineering'},{head:'d'.repeat(40)},
     {runStatus:'running'},{runStatus:'completed',outcome:'failed'},{outcome:'failed'}]) {
     const s=setup(t,withKanban);
     s.evidence.reviews=[];
@@ -203,7 +204,7 @@ test('a missing, unrelated, stale, unfinished or self-reviewed Kanban card is no
     await noMerge(linked,'board path has multiple hardlinks');
   } finally { db.close(); }
 });
-test('the newest decisive Kanban review run for the exact target decides across cards; non-decisive rows are ignored',async t=>{
+test('a qualifying Kanban approval admits only when no newer run by the reviewer records any other verdict for the exact target',async t=>{
   const cases:readonly [string,Record<string,unknown>,boolean][]=[
     ['newer changes_requested on a second card',{runs:[[2,'review2',verdict('changes_requested')]]},false],
     ['newer changes_requested on the same card',{runs:[[2,'review',verdict('changes_requested')]]},false],
@@ -216,7 +217,7 @@ test('the newest decisive Kanban review run for the exact target decides across 
     ['missing metadata',{metadata:null},false],
     ['newer approval after a rejection on a second card',{metadata:verdict('changes_requested'),runs:[[2,'review2',verdict('approved')]]},true],
     ['newer changes_requested for another head on a second card',{runs:[[2,'review2',verdict('changes_requested','d'.repeat(40))]]},true],
-    ['newer changes_requested on an unlinked second card',{runs:[[2,'review2',verdict('changes_requested'),{linked:false}]]},true],
+    ['newer changes_requested on an unlinked second card',{runs:[[2,'review2',verdict('changes_requested'),{linked:false}]]},false],
     ['newer changes_requested by another reviewer on a second card',{runs:[[2,'review2',verdict('changes_requested'),{profile:'claude-engineering'}]]},true],
     ['newer run without a verdict on a second card',{runs:[[2,'review2',verdict()]]},true],
     ['newer run without metadata on a second card',{runs:[[2,'review2',null]]},true],
@@ -224,6 +225,19 @@ test('the newest decisive Kanban review run for the exact target decides across 
     ['newer approval on an unlinked card after a rejection',{metadata:verdict('changes_requested'),runs:[[2,'review2',verdict('approved'),{linked:false}]]},false],
     ['rejection on a second card superseded by a newer approval on that card',{runs:[[2,'review2',verdict('changes_requested')],[3,'review2',verdict('approved')]]},true],
     ['approval on a second card superseded by a newer rejection on that card',{runs:[[2,'review2',verdict('approved')],[3,'review2',verdict('changes_requested')]]},false],
+    ['later run without a verdict on the rejecting card',{runs:[[2,'review2',verdict('changes_requested')],[3,'review2',verdict()]]},false],
+    ['later run without metadata on the rejecting card',{runs:[[2,'review2',verdict('changes_requested')],[3,'review2',null]]},false],
+    ['newer changes_requested on an unfinished second card',{runs:[[2,'review2',verdict('changes_requested'),{status:'running'}]]},false],
+    ['newer unknown verdict on a second card',{runs:[[2,'review2',verdict('lgtm')]]},false],
+    ['newer differently cased approval on a second card',{runs:[[2,'review2',verdict('APPROVED')]]},false],
+    ['newer explicit null verdict on a second card',{runs:[[2,'review2',verdict(null)]]},false],
+    ['newer non-string verdict on a second card',{runs:[[2,'review2',verdict(['approved'])]]},false],
+    ['unknown verdict',{metadata:verdict('lgtm')},false],
+    ['explicit null verdict',{metadata:verdict(null)},false],
+    ['unknown verdict superseded by newer unknown verdict on the same card',{metadata:verdict('lgtm'),runs:[[2,'review',verdict('approve')]]},false],
+    ['newer unknown verdict by another reviewer on a second card',{runs:[[2,'review2',verdict('lgtm'),{profile:'claude-engineering'}]]},true],
+    ['newer approval after a rejection on the same card',{metadata:verdict('changes_requested'),runs:[[2,'review',verdict('approved')]]},true],
+    ['newer approval after an explicit null verdict on a second card',{metadata:verdict(null),runs:[[2,'review2',verdict('approved')]]},true],
   ];
   for (const [detail,card,admitted] of cases) {
     const s=setup(t,withKanban);
