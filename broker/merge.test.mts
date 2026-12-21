@@ -5,7 +5,6 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { BOTS, MERGED, brokerRoot, fakeGithub, stubWindowsAcl } from './flow.fixture.mts';
-import { permissionsFor } from './operations.mts';
 import { mergeHandler } from './merge.mts';
 import { ReceiptStore } from './receipt.mts';
 import { run as claude } from './github-claude.mts';
@@ -57,7 +56,6 @@ function setup(t:T, edit:(p:Record<string,any>)=>void=withMerge('rebase'), pr:Re
   return {root,api,evidence,responses,send,merge,verify,puts,receipts,tokens};
 }
 test('Claude pr.merge verification requests exactly contents:write on a public repository',async t=>{
-  assert.deepEqual(permissionsFor('pr.merge',false,false,true,'claude'),{contents:'write'});
   const s=setup(t), operationId=randomUUID();
   assert.equal((await s.merge(operationId)).ok,true);
   assert.equal((await s.verify(operationId)).ok,true);
@@ -72,7 +70,10 @@ test('Claude refuses a red exact-head check before sending a merge or writing a 
   assert.deepEqual(s.receipts(),[]);
 });
 const withKanban = (p:Record<string,any>) => { p.runtimes.claude.repositories[0].merge = {method:'rebase',kanban:true}; };
-function kanbanBoard(root:string, {linked=true,reviewStatus='done',profile='codex-engineering-qa',head=HEAD,runStatus='done',outcome='completed'}={}) {
+const verdict = (review_outcome?:string, sha=HEAD) => JSON.stringify({review_outcome,mergeReview:{repository,prNumber:80,sha}});
+type Run = readonly [id:number, card:string, metadata:string|null];
+function kanbanBoard(root:string, {linked=true,reviewStatus='done',profile='codex-engineering-qa',head=HEAD,runStatus='done',outcome='completed',
+  metadata=verdict('approved',head),runs=[] as readonly Run[]}={}) {
   const file=path.resolve(root,'..','kanban.db');
   const db=new DatabaseSync(file);
   db.exec(`PRAGMA journal_mode=WAL;
@@ -80,10 +81,16 @@ function kanbanBoard(root:string, {linked=true,reviewStatus='done',profile='code
     CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
     CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT, outcome TEXT, profile TEXT, metadata TEXT);
     INSERT INTO tasks VALUES ('builder','done','claude-engineering');`);
-  db.prepare('INSERT INTO tasks VALUES (?,?,?)').run('review',reviewStatus,profile);
-  if (linked) db.exec("INSERT INTO task_links VALUES ('builder','review')");
-  db.prepare('INSERT INTO task_runs VALUES (?,?,?,?,?,?)').run(1,'review',runStatus,outcome,profile,
-    JSON.stringify({review_outcome:'approved',mergeReview:{repository,prNumber:80,sha:head}}));
+  const card=db.prepare('INSERT OR IGNORE INTO tasks VALUES (?,?,?)'), link=db.prepare('INSERT INTO task_links VALUES (?,?)');
+  const run=db.prepare('INSERT INTO task_runs VALUES (?,?,?,?,?,?)');
+  card.run('review',reviewStatus,profile);
+  if (linked) link.run('builder','review');
+  run.run(1,'review',runStatus,outcome,profile,metadata);
+  // Further finished runs by the configured reviewer, each on a linked done review card.
+  for (const [id,task,data] of runs) {
+    if (card.run(task,'done','codex-engineering-qa').changes) link.run('builder',task);
+    run.run(id,task,'done','completed','codex-engineering-qa',data);
+  }
   return db;
 }
 // Hermes writes a finished run either as status 'done' or as status 'completed', both with outcome 'completed'.
@@ -195,6 +202,30 @@ test('a missing, unrelated, stale, unfinished or self-reviewed Kanban card is no
     fs.linkSync(file,`${file}.hardlink`);
     await noMerge(linked,'board path has multiple hardlinks');
   } finally { db.close(); }
+});
+test('the newest Kanban review run for the exact target decides across cards and supersedes older verdicts',async t=>{
+  const cases:readonly [string,Record<string,unknown>,boolean][]=[
+    ['newer changes_requested on a second card',{runs:[[2,'review2',verdict('changes_requested')]]},false],
+    ['newer changes_requested on the same card',{runs:[[2,'review',verdict('changes_requested')]]},false],
+    ['newer run without a verdict on the same card',{runs:[[2,'review',verdict()]]},false],
+    ['newer run without metadata on the same card',{runs:[[2,'review',null]]},false],
+    ['newer run for another head on the same card',{runs:[[2,'review',verdict('approved','d'.repeat(40))]]},false],
+    ['missing approval verdict',{metadata:verdict()},false],
+    ['negative approval verdict',{metadata:verdict('changes_requested')},false],
+    ['missing review target',{metadata:JSON.stringify({review_outcome:'approved'})},false],
+    ['missing metadata',{metadata:null},false],
+    ['newer approval after a rejection on a second card',{metadata:verdict('changes_requested'),runs:[[2,'review2',verdict('approved')]]},true],
+    ['newer changes_requested for another head on a second card',{runs:[[2,'review2',verdict('changes_requested','d'.repeat(40))]]},true],
+  ];
+  for (const [detail,card,admitted] of cases) {
+    const s=setup(t,withKanban);
+    s.evidence.reviews=[];
+    const db=kanbanBoard(s.root,card);
+    try {
+      if (admitted) assert.equal((await s.merge()).ok,true,detail);
+      else await noMerge(s,detail);
+    } finally { db.close(); }
+  }
 });
 test('Claude refreshes the PR after evidence reads and refuses drafted or moved targets',async t=>{
   for (const change of [{draft:true},{id:8001},{base:{ref:'main',sha:'e'.repeat(40)}}]) {
