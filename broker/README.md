@@ -431,8 +431,9 @@ control by an authorized operator. No request field grants publication authority
 
 For a private repository, use an entry such as
 `{"slug":"example/hermes-project","id":123,"private":true}` in either policy
-version. Only repository names starting with `hermes-` are admitted as private;
-other private entries are denied, including omission from read-token scope.
+version. The explicit entry is the allowlist: any repository name is admitted as
+private by its own entry, and a private repository missing from the runtime's
+entries is refused. There is no wildcard or name-prefix scope.
 Omit `private` for a public repository; `false` and any other value
 are invalid. A mutation's token repository list, when present, must report the
 matching `private` flag. The authenticated target read and the required
