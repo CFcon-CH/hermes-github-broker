@@ -1,6 +1,6 @@
 import { fail, isBotActor, positive, sameObjectFormat } from './contract.mts';
 import { MERGE_COMMITS, MERGE_PAGE } from './transport.mts';
-import { kanbanApproved } from './merge-kanban.mts';
+import { kanbanVerdict } from './merge-kanban.mts';
 import type { Context } from './operations.mts';
 
 export type Data = Record<string,unknown>;
@@ -85,5 +85,8 @@ export async function checkClaudeMerge(c:Context, item:Data):Promise<void> {
   const author = c.identity.reviewBots!.find(bot=>isBotActor(bot,item.user));
   if (!author) return refuse();
   await workflowsUnchanged(c,item,sha);
-  if (!await kanbanApproved(c,author.runtime) && !await githubApproved(c,author.botId,sha)) refuse();
+  // A known board rejection refuses outright; only a board without evidence defers to the GitHub reviews.
+  const board = await kanbanVerdict(c,author.runtime);
+  if (board === 'veto') return refuse();
+  if (board !== 'approved' && !await githubApproved(c,author.botId,sha)) refuse();
 }

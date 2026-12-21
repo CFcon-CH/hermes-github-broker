@@ -402,9 +402,12 @@ Claude). Its latest run must record structured metadata, for example:
 {"review_outcome":"approved","mergeReview":{"repository":"example/hermes-project","prNumber":123,"sha":"0123456789abcdef0123456789abcdef01234567"}}
 ```
 
-An unavailable board or nonmatching entry cannot authorize a merge; the GitHub
-review route still applies. Board provisioning and actual GitHub review submission
-are outside this broker change.
+Only the newest run by that reviewer for the exact target that records a
+`review_outcome` decides. Any verdict other than exactly `"approved"` there is a
+board veto: the merge is refused even with a current GitHub approval. An
+unavailable board, no such run, or a newest approval that does not qualify
+cannot authorize a merge; the GitHub review route still applies. Board
+provisioning and actual GitHub review submission are outside this broker change.
 
 To enable `pr.ready`, list it in the selected runtime's operations and add
 `"ready": {"workflowId": 123}` to its repository entry. Use the positive numeric
