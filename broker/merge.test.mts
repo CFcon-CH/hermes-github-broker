@@ -334,3 +334,11 @@ test('pr.merge readback checks merge_commit_sha only when GitHub returns it',asy
   for (const commit of [{}, {merge_commit_sha:null}, {merge_commit_sha:'b'.repeat(40)}]) await mergeHandler.readback(ctx({...merged, ...commit}), receipt);
   for (const bad of ['not-a-sha', 'b'.repeat(39), 'B'.repeat(40), 42]) await assert.rejects(()=>mergeHandler.readback(ctx({...merged, merge_commit_sha:bad}), receipt), {message:'verification-failed'}, String(bad));
 });
+test('the request budget covers the longest admitted history: ten linear commits merge and read back',async t=>{
+  const s=setup(t), base=baseSHA(HEAD);
+  const ids=Array.from({length:9},(_,i)=>String(i+1).repeat(40)).concat([HEAD]);
+  s.responses.compare.total_commits=10; s.responses.compare.commits=ids.map(sha=>({sha}));
+  ids.forEach((sha,i)=>s.responses.commits.set(sha,{sha,parents:[{sha:i?ids[i-1]:base}],files:[{filename:'src/widget.mts',status:'added'}]}));
+  assert.equal((await s.merge()).status,'verified');
+  assert.equal(s.puts().length,1);
+});
