@@ -146,7 +146,7 @@ const refusals:[string,(token:Record<string,any>)=>void][] = [
   ['an unknown repository without a slug',token=>{token.repositories[1]={id:57,private:false};}],
   ['a repository without its slug',token=>{delete token.repositories[1].full_name;}],
   ['a repository listed by slug only',token=>{delete token.repositories[1].id;}],
-  ['a repository whose slug differs in case',token=>{token.repositories[0].full_name='Example/Project';}],
+  ['a repository whose slug differs in case',token=>{token.repositories[0].full_name=REPOS[0].slug.toUpperCase();}],
   ['a repeated repository in place of another',token=>{token.repositories[1]={...token.repositories[0],full_name:REPOS[0].slug};}],
   ['a repository reported internal',token=>{token.repositories[0].visibility='internal';}],
   ['a repository reported private by visibility only',token=>{token.repositories[1].visibility='private';}],
