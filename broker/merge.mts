@@ -15,15 +15,15 @@ export const mergeHandler: Handler = {
   requests:12 + MERGE_COMMITS,
   fields:() => ({}),
   async preflight(c) {
+    // config.mts admits pr.merge for Claude alone; refuse here too, so no runtime ever merges without the guard.
+    if (c.runtime !== 'claude') fail('policy-invalid');
     const r = c.request, slug = c.repo.slug;
     const item = await pull(c.http, c.token, slug, r.prNumber!, 'target-refused');
     checkTarget(c,item);
-    if (c.runtime === 'claude') {
-      await checkClaudeMerge(c,item);
-      const current = await pull(c.http,c.token,slug,r.prNumber!,'target-refused');
-      checkTarget(c,current);
-      if (current.id !== item.id || side(current.base).sha !== side(item.base).sha) fail('target-refused');
-    }
+    await checkClaudeMerge(c,item);
+    const current = await pull(c.http,c.token,slug,r.prNumber!,'target-refused');
+    checkTarget(c,current);
+    if (current.id !== item.id || side(current.base).sha !== side(item.base).sha) fail('target-refused');
     return {prNumber:r.prNumber, targetId:item.id as number, sha:r.sha};
   },
   async mutate(c, _receipt, save) {

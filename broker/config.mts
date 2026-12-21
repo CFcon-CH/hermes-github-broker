@@ -65,8 +65,8 @@ export function validatePolicy(value: unknown, runtime: Runtime, request: Reques
       const ids = i.allowedAuthorBotIds;
       if (ids !== undefined && (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length || ids.some(id => !values.some(o => o.botId === id)))) fail('policy-invalid');
     }
-    const selected = runtimes[runtime] as Identity | undefined;
-    if (!selected) fail('policy-invalid');
+    // An own key only: a runtime name such as `constructor` must not select an inherited value.
+    const selected = Object.hasOwn(runtimes, runtime) ? runtimes[runtime] as Identity : fail('policy-invalid');
     const authors = (selected.allowedAuthorBotIds ?? [selected.botId]).map(id => values.find(o => o.botId === id)!);
     // Keep unrelated public entries usable when an older policy still lists a non-Hermes private repo.
     // Never pass an empty repository ID set to the installation-token endpoint.

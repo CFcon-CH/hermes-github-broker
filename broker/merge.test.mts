@@ -10,6 +10,8 @@ import { mergeHandler } from './merge.mts';
 import { ReceiptStore } from './receipt.mts';
 import { run as claude } from './github-claude.mts';
 import { run as codex } from './github-codex.mts';
+import { run as qwen } from './github-qwen.mts';
+import { validatePolicy } from './config.mts';
 stubWindowsAcl();
 type T = {after:(fn:()=>void)=>void};
 const repository = 'example/project', HEAD = 'a'.repeat(40);
@@ -23,8 +25,8 @@ const baseSHA = (sha:string) => 'c'.repeat(sha.length);
 const withMerge = (method:string) => (p:Record<string,any>) => { for (const r of Object.values(p.runtimes) as any[]) r.repositories[0].merge = {method}; };
 const PRIVATE = 'example/hermes-project';
 const asPrivate = (edit:(p:Record<string,any>)=>void) => (p:Record<string,any>) => { edit(p); Object.assign(p.runtimes.claude.repositories[0],{slug:PRIVATE,private:true}); };
-function setup(t:T, runtime:'claude'|'codex'='claude', edit:(p:Record<string,any>)=>void=withMerge('rebase'), pr:Record<string,unknown>={}, hidden=false) {
-  const slug=hidden?PRIVATE:repository, root=brokerRoot(t,runtime,hidden?asPrivate(edit):edit), api=fakeGithub(runtime,undefined,slug), run=runtime==='claude'?claude:codex;
+function setup(t:T, edit:(p:Record<string,any>)=>void=withMerge('rebase'), pr:Record<string,unknown>={}, hidden=false) {
+  const slug=hidden?PRIVATE:repository, root=brokerRoot(t,'claude',hidden?asPrivate(edit):edit), api=fakeGithub('claude',undefined,slug);
   api.control.privateRepo=hidden;
   api.pulls.set(80,{id:8000,number:80,state:'open',merged:false,draft:false,mergeable:true,merge_commit_sha:null,merged_by:null,
     changed_files:1,user:actor(0),base:{ref:'main',sha:baseSHA(HEAD),repo:{full_name:slug}},head:{ref:'feat/m',sha:HEAD,repo:{full_name:slug}},...pr});
@@ -46,7 +48,7 @@ function setup(t:T, runtime:'claude'|'codex'='claude', edit:(p:Record<string,any
     }
     return api.fetch(url,init);
   };
-  const send=(request:Record<string,unknown>)=>run(JSON.stringify({repository:slug,...request}),{root,fetch:fetcher});
+  const send=(request:Record<string,unknown>)=>claude(JSON.stringify({repository:slug,...request}),{root,fetch:fetcher});
   const merge=(operationId=randomUUID(),sha=HEAD)=>send({operationId,operation:'pr.merge',prNumber:80,sha});
   const verify=(operationId:string)=>send({operationId,operation:'verify'});
   const puts=()=>api.calls.filter(c=>c.method==='PUT');
@@ -80,7 +82,7 @@ function kanbanBoard(root:string, {linked=true,reviewStatus='done',profile='code
   return db;
 }
 test('Claude admits a linked done cross-review card recorded on the configured local board without GitHub approval',async t=>{
-  const s=setup(t,'claude',withKanban);
+  const s=setup(t,withKanban);
   s.evidence.reviews=[];
   const db=kanbanBoard(s.root);
   try { assert.equal((await s.merge()).ok,true); }
@@ -114,7 +116,7 @@ test('Claude refuses workflow deltas, invalid rename evidence, and incomplete ex
     Object.assign(s.evidence,{files});
     await noMerge(s,JSON.stringify(files));
   }
-  for (const pr of [{changed_files:0},{changed_files:300},{base:{ref:'main',sha:'not-an-object-id'}}]) await noMerge(setup(t,'claude',withMerge('rebase'),pr),JSON.stringify(pr));
+  for (const pr of [{changed_files:0},{changed_files:300},{base:{ref:'main',sha:'not-an-object-id'}}]) await noMerge(setup(t,withMerge('rebase'),pr),JSON.stringify(pr));
   const wrongBase=setup(t);
   wrongBase.responses.compare.base_commit={sha:'e'.repeat(40)};
   await noMerge(wrongBase,'wrong comparison base');
@@ -167,18 +169,18 @@ test('Claude refuses uncertain or nonlinear incoming commit history',async t=>{
 });
 test('a missing, unrelated, stale, unfinished or self-reviewed Kanban card is not authority',async t=>{
   for (const card of [{linked:false},{reviewStatus:'running'},{profile:'claude-engineering'},{head:'d'.repeat(40)}]) {
-    const s=setup(t,'claude',withKanban);
+    const s=setup(t,withKanban);
     s.evidence.reviews=[];
     const db=kanbanBoard(s.root,card);
     try { await noMerge(s,JSON.stringify(card)); }
     finally { db.close(); }
   }
-  const absent=setup(t,'claude',withKanban);
+  const absent=setup(t,withKanban);
   absent.evidence.reviews=[];
   await noMerge(absent,'no board');
   fs.mkdirSync(path.resolve(absent.root,'..','kanban.db'));
   await noMerge(absent,'board path is not a file');
-  const linked=setup(t,'claude',withKanban);
+  const linked=setup(t,withKanban);
   linked.evidence.reviews=[];
   const db=kanbanBoard(linked.root);
   try {
@@ -194,13 +196,34 @@ test('Claude refreshes the PR after evidence reads and refuses drafted or moved 
     await noMerge(s,JSON.stringify(change));
   }
 });
-test('only Claude merges: another runtime with pr.merge and a merge entry is refused before any provider call',async t=>{
-  const s=setup(t,'codex');
-  assert.equal((await s.merge()).error,'policy-invalid');
-  assert.deepEqual(s.api.calls,[]);assert.deepEqual(s.receipts(),[]);
+// Qwen copies Codex's opt-ins (pr.merge listed, a merge entry) with its own identity and key.
+const withQwen = (p:Record<string,any>) => {
+  withMerge('rebase')(p);
+  p.runtimes.qwen={...p.runtimes.codex,appId:13,clientId:'Iv.synthetic2',botId:35,botLogin:'synthetic2[bot]',installationId:46,keyRef:'synthetic2.pem'};
+};
+for (const [runtime,run] of [['codex',codex],['qwen',qwen]] as const) test(`only Claude merges: ${runtime} with pr.merge and a merge entry is refused before key access, provider call or receipt`,async t=>{
+  const root=brokerRoot(t,'codex',withQwen), keys=path.join(root,'keys'), api=fakeGithub('codex');
+  fs.copyFileSync(path.join(keys,'synthetic1.pem'),path.join(keys,'synthetic2.pem'));fs.chmodSync(path.join(keys,'synthetic2.pem'),0o600);
+  const policy=JSON.parse(fs.readFileSync(path.join(root,'policy.json'),'utf8'));
+  assert.ok(policy.runtimes[runtime].operations.includes('pr.merge'));assert.deepEqual(policy.runtimes[runtime].repositories[0].merge,{method:'rebase'});
+  const opened=t.mock.method(fs,'openSync'), stat=t.mock.method(fs,'lstatSync');
+  const result=await run(JSON.stringify({repository,operationId:randomUUID(),operation:'pr.merge',prNumber:80,sha:HEAD}),{root,fetch:api.fetch});
+  const touched=[...opened.mock.calls,...stat.mock.calls].map(c=>String(c.arguments[0])).filter(file=>file.startsWith(keys));
+  opened.mock.restore();stat.mock.restore();
+  assert.equal(result.error,'policy-invalid');
+  assert.deepEqual(touched,[]);assert.deepEqual(api.calls,[]);assert.deepEqual(fs.readdirSync(path.join(root,'receipts')),[]);
+});
+test('policy admits pr.merge for the exact runtime name claude only: case variants, aliases, missing and unknown runtimes are refused',t=>{
+  const root=brokerRoot(t,'claude',withQwen), policy=JSON.parse(fs.readFileSync(path.join(root,'policy.json'),'utf8'));
+  const request={operationId:randomUUID(),repository,operation:'pr.merge' as const,prNumber:80,sha:HEAD};
+  assert.deepEqual(validatePolicy(policy,'claude',request).reviewBots?.map(b=>b.runtime),['claude','codex','qwen']);
+  for (const runtime of ['Claude','CLAUDE','cLaUdE',' claude','claude ','claude\n','claude-code','claude_code','claude-app','github-claude','anthropic',
+    'codex','Codex','qwen','QWEN','gemini','','undefined','constructor','__proto__','toString','hasOwnProperty',undefined,null,0]) {
+    assert.throws(()=>validatePolicy(policy,runtime as never,request),{message:'policy-invalid'},JSON.stringify(runtime));
+  }
 });
 test('a private hermes- repository merges with Checks and PR read, and verify needs only PR read',async t=>{
-  const s=setup(t,'claude',withMerge('rebase'),{},true), operationId=randomUUID();
+  const s=setup(t,withMerge('rebase'),{},true), operationId=randomUUID();
   assert.equal((await s.merge(operationId)).status,'verified');
   assert.equal((await s.verify(operationId)).status,'verified');
   assert.deepEqual(s.api.calls.filter(c=>c.url.endsWith('/access_tokens')).map(c=>c.body.permissions),
@@ -208,7 +231,7 @@ test('a private hermes- repository merges with Checks and PR read, and verify ne
   assert.equal(s.puts().length,1);
 });
 for (const method of ['rebase','squash']) test(`Claude pr.merge merges at the head with the ${method} policy method, verifies and never replays`,async t=>{
-  const s=setup(t,'claude',withMerge(method)), operationId=randomUUID();
+  const s=setup(t,withMerge(method)), operationId=randomUUID();
   const result=await s.merge(operationId);
   assert.equal(result.ok,true,JSON.stringify(result));assert.equal(result.operation,'pr.merge');assert.equal(result.status,'verified');
   assert.equal(result.prNumber,80);assert.equal(result.targetId,8000);assert.equal(result.mergeSha,MERGED);assert.equal(result.attribution,'bot-actor');
@@ -221,7 +244,7 @@ for (const method of ['rebase','squash']) test(`Claude pr.merge merges at the he
 const HEAD256 = 'a'.repeat(64), MERGED256 = 'b'.repeat(64);
 const pull256 = {head:{ref:'feat/m',sha:HEAD256,repo:{full_name:repository}},base:{ref:'main',sha:baseSHA(HEAD256),repo:{full_name:repository}}};
 test('pr.merge binds and verifies SHA-256 object IDs',async t=>{
-  const s=setup(t,'claude',withMerge('rebase'),pull256), id=randomUUID();
+  const s=setup(t,withMerge('rebase'),pull256), id=randomUUID();
   s.api.control.mergeSha=MERGED256;
   const result=await s.merge(id,HEAD256);
   assert.equal(result.ok,true,JSON.stringify(result));
@@ -230,12 +253,12 @@ test('pr.merge binds and verifies SHA-256 object IDs',async t=>{
   assert.equal((await s.verify(id)).mergeSha,MERGED256);
 });
 test('pr.merge refuses a mixed-format head before any PUT',async t=>{
-  const s=setup(t,'claude',withMerge('rebase'),pull256);
+  const s=setup(t,withMerge('rebase'),pull256);
   assert.equal((await s.merge()).error,'target-refused');
   assert.equal(s.puts().length,0);
 });
 test('a mixed-format PUT answer is not evidence of a merge, and mixed readback fails',async t=>{
-  const s=setup(t,'claude',withMerge('rebase'),pull256), id=randomUUID();
+  const s=setup(t,withMerge('rebase'),pull256), id=randomUUID();
   assert.equal((await s.merge(id,HEAD256)).error,'outcome-unknown');
   assert.equal((await s.verify(id)).error,'verification-failed');
   assert.equal(s.puts().length,1);
@@ -244,13 +267,13 @@ test('preflight refuses an unmergeable, moved, foreign or non-default-base pull 
   const fork={ref:'feat/m',sha:HEAD,repo:{full_name:'other/project'}};
   for (const pr of [{state:'closed'},{merged:true},{draft:true},{mergeable:null},{mergeable:false},{head:{...fork,sha:'c'.repeat(40),repo:{full_name:repository}}},
     {head:fork},{head:{ref:'feat/m',sha:HEAD,repo:null}},{base:{ref:'develop',repo:{full_name:repository}}}]) {
-    const s=setup(t,'claude',withMerge('rebase'),pr), result=await s.merge();
+    const s=setup(t,withMerge('rebase'),pr), result=await s.merge();
     assert.equal(result.error,'target-refused',JSON.stringify(pr));assert.equal(s.puts().length,0);assert.deepEqual(s.receipts(),[]);
   }
 });
 test('a repository without a merge entry, or with an unknown method, refuses before any network call',async t=>{
   for (const edit of [()=>{},withMerge('fast-forward'),(p:Record<string,any>)=>{p.runtimes.claude.repositories[0].merge={method:'rebase',auto:true};}]) {
-    const s=setup(t,'claude',edit), result=await s.merge();
+    const s=setup(t,edit), result=await s.merge();
     assert.equal(result.error,'policy-invalid');assert.equal(s.api.calls.length,0);assert.deepEqual(s.receipts(),[]);
   }
 });
@@ -317,6 +340,14 @@ function ctx(answer:Record<string,unknown>, merge?:{method:string}) {
   return {http, token:'t', target:{default_branch:'main'}, request:{operationId:randomUUID(), repository, operation:'pr.merge', prNumber:80, sha:HEAD},
     identity:{botId:bot.id, botLogin:bot.login, repositories:[{slug:repository, id:55, ...(merge ? {merge} : {})}]}, repo:{slug:repository, id:55}} as any;
 }
+test('pr.merge preflight refuses every runtime other than Claude before any provider call, even past policy admission',async()=>{
+  for (const runtime of ['codex','qwen','Claude',undefined]) {
+    const c=ctx({}), calls:unknown[]=[];
+    c.runtime=runtime; c.http=async(...args:unknown[])=>{calls.push(args);return {};};
+    await assert.rejects(()=>mergeHandler.preflight(c), {message:'policy-invalid'}, String(runtime));
+    assert.deepEqual(calls,[],String(runtime));
+  }
+});
 test('pr.merge handler refuses a merge entry that vanished and records no mergeSha for a malformed answer',async()=>{
   await assert.rejects(()=>mergeHandler.mutate(ctx({sha:HEAD}), {} as any, ()=>{}), {message:'policy-invalid'});
   const gone = ctx({sha:HEAD}); gone.identity.repositories = [];
