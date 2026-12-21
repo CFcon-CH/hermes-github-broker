@@ -161,6 +161,8 @@ The clean repository lives under the broker's private root; on Windows it is saf
 by inheriting the checked root's ACL, not by its own check.
 
 Configuration is trusted operator input, not authority supplied by the caller.
+Each runtime's explicit repository entries are its only allowlist; no name pattern
+or wildcard widens it, and a private repository is admitted by its own entry alone.
 An entry without `private` requires `private: false` from GitHub; an entry with
 the literal `"private": true` requires `private: true`. This applies to a
 mutation's token list if present, its authenticated target read, and the required

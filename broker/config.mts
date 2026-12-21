@@ -68,12 +68,12 @@ export function validatePolicy(value: unknown, runtime: Runtime, request: Reques
     // An own key only: a runtime name such as `constructor` must not select an inherited value.
     const selected = Object.hasOwn(runtimes, runtime) ? runtimes[runtime] as Identity : fail('policy-invalid');
     const authors = (selected.allowedAuthorBotIds ?? [selected.botId]).map(id => values.find(o => o.botId === id)!);
-    // Keep unrelated public entries usable when an older policy still lists a non-Hermes private repo.
-    // Never pass an empty repository ID set to the installation-token endpoint.
-    const repositories = selected.repositories.filter(r => r.private !== true || /^[^/]+\/hermes-/i.test(r.slug));
-    const result = {...selected, repositories, authorEmails: authors.map(o => noreply(o.botId, o.botLogin).toLowerCase())};
-    if (request.operation === 'token.read') return repositories.length && selected.operations.includes('token.read') ? result : fail('policy-invalid');
-    const entry = repositories.find(r => r.slug === request.repository);
+    // The explicit entry is the allowlist: a private repository is admitted by its own
+    // `"private": true` entry, whatever its name. There is no implicit or wildcard private scope.
+    const result = {...selected, authorEmails: authors.map(o => noreply(o.botId, o.botLogin).toLowerCase())};
+    // Version 1 admits no token.read in operations, so the listing alone is its opt-in.
+    if (request.operation === 'token.read') return selected.operations.includes('token.read') ? result : fail('policy-invalid');
+    const entry = selected.repositories.find(r => r.slug === request.repository);
     if (!entry) fail('policy-invalid');
     if (request.operation === 'identity' ? !v2 : request.operation !== 'verify' && !selected.operations.includes(request.operation)) fail('policy-invalid');
     // Only the Claude App merges, and only through the broker's own merge guard.
