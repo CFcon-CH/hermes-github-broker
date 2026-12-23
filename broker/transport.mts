@@ -15,7 +15,10 @@ const CREATE_PULL_PATH = new RegExp(`^${REPO_PATH}/pulls$`);
 const TAG_COMPARE = new RegExp(`^${REPO_PATH}/compare/${OBJECT_ID.source}\\.\\.\\.${OBJECT_ID.source}\\?per_page=1&page=2$`);
 export const MERGE_PAGE = 100;
 export const MERGE_COMMITS = 10;
+/** Actions job lookups one merge may make to prove that check runs are attempts of one job. */
+export const MERGE_JOBS = 20;
 const MERGE_COMPARE = new RegExp(`^${REPO_PATH}/compare/${OBJECT_ID.source}\\.\\.\\.${OBJECT_ID.source}\\?per_page=${MERGE_COMMITS}&page=1$`);
+const MERGE_JOB = new RegExp(`^${REPO_PATH}/actions/jobs/[1-9][0-9]*$`);
 const MERGE_CHECKS = new RegExp(`^${REPO_PATH}/commits/${OBJECT_ID.source}/check-runs\\?filter=all&per_page=${MERGE_PAGE}$`);
 export const READY_RUN_PAGE = 25, READY_RUN_PAGES = 3, READY_TIMELINE_PAGE = 25;
 const UTC_SECOND = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
@@ -77,7 +80,7 @@ export function transport(fetcher: typeof fetch = fetch, limit = 10): Http {
   return async (method, endpoint, token, body, absent, list) => {
     const readyRuns = READY_RUNS.test(endpoint), compare = TAG_COMPARE.test(endpoint) || MERGE_COMPARE.test(endpoint);
     const shaped = /^\/+graphql(?:[/?]|$)/i.test(endpoint) ? endpoint === '/graphql' && method === 'POST' && !absent && !list && readyGraphql(body)
-      : readyRuns || compare || MERGE_CHECKS.test(endpoint) ? method === 'GET' && !body && !absent && !list
+      : readyRuns || compare || MERGE_CHECKS.test(endpoint) || MERGE_JOB.test(endpoint) ? method === 'GET' && !body && !absent && !list
       : list ? method === 'GET' && (PATH.test(endpoint) || QUERY.test(endpoint)) : PATH.test(endpoint);
     const pathToCheck = compare ? endpoint.slice(0,endpoint.lastIndexOf('/')) : endpoint;
     if (++count > limit || !shaped || !(METHODS as readonly string[]).includes(method) || pathToCheck.includes('..')) fail('transport-failed');

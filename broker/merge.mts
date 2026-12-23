@@ -2,7 +2,7 @@ import { fail, isBotActor, matches, pickIds, positive, sameObjectFormat, SHA } f
 import { owner, pull } from './pulls.mts';
 import type { Context, Handler } from './operations.mts';
 import { checkClaudeMerge } from './merge-guard.mts';
-import { MERGE_COMMITS } from './transport.mts';
+import { MERGE_COMMITS, MERGE_JOBS } from './transport.mts';
 const side = (value:unknown) => (value ?? {}) as Record<string, unknown>;
 // config.mts admits pr.merge only for a repository with a merge entry.
 const method = (c:Context) => c.identity.repositories.find(r => r.slug === c.repo.slug)?.merge?.method ?? fail('policy-invalid');
@@ -12,7 +12,7 @@ function checkTarget(c:Context,item:Record<string,unknown>):void {
 }
 export const mergeHandler: Handler = {
   kind:'pull',
-  requests:12 + MERGE_COMMITS,
+  requests:12 + MERGE_COMMITS + MERGE_JOBS,
   fields:() => ({}),
   async preflight(c) {
     // config.mts admits pr.merge for Claude alone; refuse here too, so no runtime ever merges without the guard.
