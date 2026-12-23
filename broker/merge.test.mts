@@ -16,8 +16,8 @@ type T = {after:(fn:()=>void)=>void};
 const repository = 'example/project', HEAD = 'a'.repeat(40);
 const actor = (i:number) => ({...BOTS[i],type:'Bot'});
 const snapshot = (sha:string) => ({checks:{total_count:2,check_runs:[
-  {id:1,head_sha:sha,name:'SonarCloud Code Analysis',app:{id:12526},status:'completed',conclusion:'success'},
-  {id:2,head_sha:sha,name:'CI',app:{id:15368},status:'completed',conclusion:'success'},
+  {id:1,head_sha:sha,name:'SonarCloud Code Analysis',app:{id:12526},check_suite:{id:11},status:'completed',conclusion:'success'},
+  {id:2,head_sha:sha,name:'CI',app:{id:15368},check_suite:{id:12},status:'completed',conclusion:'success'},
 ] as unknown[]}, files:[{filename:'src/widget.mts',status:'added'}] as unknown[],
 reviews:[{user:actor(1),state:'APPROVED',commit_id:sha}] as unknown[]});
 const baseSHA = (sha:string) => 'c'.repeat(sha.length);
@@ -120,6 +120,64 @@ test('Claude refuses incomplete, duplicate, foreign, pending and untrusted Sonar
     Object.assign(s.evidence.checks,checks);
     await noMerge(s,JSON.stringify(checks));
   }
+});
+// Further runs next to the green Sonar run (id 1); `ci` is the green CI run (id 2) of the default snapshot.
+const ci = {id:2,head_sha:HEAD,name:'CI',app:{id:15368},check_suite:{id:12},status:'completed',conclusion:'success'};
+function withRuns(t:T, ...runs:Record<string,unknown>[]) {
+  const s=setup(t);
+  s.evidence.checks.check_runs.splice(1,1,...runs);
+  s.evidence.checks.total_count=1+runs.length;
+  return s;
+}
+test('Claude refuses a check run without a valid app, check suite or name, even a superseded one',async t=>{
+  for (const check of [{app:null},{app:{}},{app:{id:0}},{app:{id:'15368'}},{check_suite:undefined},{check_suite:null},{check_suite:{}},
+    {check_suite:{id:0}},{check_suite:{id:'12'}},{name:''},{name:null},{name:7}]) {
+    // The malformed entry is an older attempt of CI; a well-formed green re-run follows it.
+    await noMerge(withRuns(t,{...ci,...check},{...ci,id:3}),JSON.stringify(check));
+  }
+});
+test('a failed check run that was re-run successfully in the same check suite merges, in either response order',async t=>{
+  // The real case: a job failed on HTTP 429 and "re-run failed jobs" created a newer green run of the same name.
+  const failed={...ci,id:158845794711,conclusion:'failure'}, rerun={...ci,id:158936092807};
+  for (const runs of [[failed,rerun],[rerun,failed]]) {
+    const s=withRuns(t,...runs);
+    assert.equal((await s.merge()).ok,true);
+    assert.equal(s.puts().length,1);
+  }
+});
+test('the newest run of an app, check suite and name decides: a newer red, running or queued run refuses, in either response order',async t=>{
+  for (const older of [{},{conclusion:'failure'}]) for (const newer of [{conclusion:'failure'},{conclusion:'cancelled'},{conclusion:'skipped'},
+    {status:'in_progress',conclusion:null},{status:'queued',conclusion:null}]) {
+    const first={...ci,...older}, second={...ci,id:3,...newer};
+    for (const runs of [[first,second],[second,first]]) await noMerge(withRuns(t,...runs),JSON.stringify(runs));
+  }
+});
+test('a green run from another app, in another check suite or under another name does not supersede a red run',async t=>{
+  const red={...ci,conclusion:'failure'};
+  for (const other of [{app:{id:15369}},{check_suite:{id:13}},{name:'ci'}]) {
+    const green={...ci,id:3,...other};
+    for (const runs of [[red,green],[green,red]]) await noMerge(withRuns(t,...runs),JSON.stringify(other));
+  }
+});
+test('group keys do not collide: a green run whose app and suite ids concatenate like those of a red run does not supersede it',async t=>{
+  await noMerge(withRuns(t,{...ci,conclusion:'failure'},{...ci,id:3,app:{id:1536},check_suite:{id:812}}),'15368+12 against 1536+812');
+});
+test('the Sonar requirement is met only by a deciding run',async t=>{
+  const sonar=(s:ReturnType<typeof setup>)=>s.evidence.checks.check_runs[0] as Record<string,unknown>;
+  // A superseded green Sonar run under a newer red one refuses; in either order.
+  for (const reverse of [false,true]) {
+    const s=withRuns(t,ci);
+    s.evidence.checks.check_runs.push({...sonar(s),id:3,conclusion:'failure'});
+    s.evidence.checks.total_count=3;
+    if (reverse) s.evidence.checks.check_runs.reverse();
+    await noMerge(s,`red Sonar re-run, reverse ${reverse}`);
+  }
+  // A red Sonar run superseded by a newer green one merges.
+  const s=withRuns(t,ci);
+  s.evidence.checks.check_runs.push({...sonar(s),id:3});
+  sonar(s).conclusion='failure';
+  s.evidence.checks.total_count=3;
+  assert.equal((await s.merge()).ok,true);
 });
 test('Claude refuses workflow deltas, invalid rename evidence, and incomplete exact-base comparisons',async t=>{
   for (const files of [null,[],[null],[{filename:'.github/workflows/ci.yml',status:'added'}],

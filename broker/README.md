@@ -298,14 +298,25 @@ not a draft, its base is the repository default branch, its head is in the same
 repository (no fork), its head SHA equals the request `sha`, and `mergeable` is
 `true` (`null`, not yet computed, also refuses; retry later).
 
-Claude admission additionally requires all check runs on that exact head to be
-completed with `success`, including `SonarCloud Code Analysis` from the SonarCloud
-GitHub App (ID 12526). It refuses an incomplete check inventory, workflow changes
-in the comparison or any incoming commit (including removals and either side of
-renames), and histories it cannot fully inspect. The bounded preflight accepts at
+Claude admission additionally requires the deciding check runs on that exact head
+to be completed with `success`, including `SonarCloud Code Analysis` from the
+SonarCloud GitHub App (ID 12526). The broker reads every check run of the head,
+superseded attempts included, and groups them by GitHub App, check suite and name.
+In each group only the newest run (the highest check run ID) decides; older
+attempts are read and must be well formed, but their result does not count. A
+failed job that was re-run successfully in the same check suite therefore no longer
+refuses, while a newer run that failed or has not completed refuses even after an
+older success. A run from another App or in another check suite never supersedes: a
+failed run in another suite, for example a separately triggered workflow run, still
+refuses. Any run without a positive unique ID, the exact head SHA, an App ID, a
+check suite ID and a non-empty name refuses. It also refuses an incomplete check
+inventory, workflow changes in the comparison or any incoming commit (including
+removals and either side of renames), and histories it cannot fully inspect. The bounded preflight accepts at
 most 100 check runs, 10 linear incoming commits, 299 net files and 29 files per
-commit. Red historical check runs are not hidden by GitHub's default `latest`
-filter. The PR author must match a configured App's GitHub bot identity. Review
+commit. The broker does not rely on GitHub's default `latest` filter: it requests
+`filter=all` and applies the supersession rule above itself, so a red run is
+set aside only by a newer run of the same App, check suite and name. The PR author
+must match a configured App's GitHub bot identity. Review
 evidence is a current `APPROVED` review of the same head by a different configured
 App bot, or an approved cross-review on the optional local Kanban board described
 below. Plain comments never count. A full review page is refused as incomplete.

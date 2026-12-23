@@ -14,13 +14,22 @@ async function checkRuns(c:Context, sha:string):Promise<void> {
   const endpoint = `/repos/${c.repo.slug}/commits/${sha}/check-runs?filter=all&per_page=${MERGE_PAGE}`;
   const {total_count:count,check_runs:runs} = await c.http('GET',endpoint,c.token);
   if (!positive(count) || count > MERGE_PAGE || !Array.isArray(runs) || runs.length !== count) return refuse();
-  const ids = new Set<number>();
-  let sonar = false;
+  // filter=all also lists superseded attempts. Per app, check suite and name only the newest run (highest id) decides;
+  // a re-run job is a new check run in the same suite. Every entry, superseded or not, must still be well formed.
+  const ids = new Set<number>(), newest = new Map<string,{id:number,green:boolean,sonar:boolean}>();
   for (const item of runs) {
-    const {id,head_sha,status,conclusion,name,app} = data(item);
-    if (!positive(id) || ids.has(id) || head_sha !== sha || status !== 'completed' || conclusion !== 'success') return refuse();
+    const {id,head_sha,status,conclusion,name,app,check_suite} = data(item), appId = data(app).id, suite = data(check_suite).id;
+    if (!positive(id) || ids.has(id) || head_sha !== sha || !positive(appId) || !positive(suite)
+      || typeof name !== 'string' || !name) return refuse();
     ids.add(id);
-    if (name === SONAR_CHECK && data(app).id === SONAR_APP_ID) sonar = true;
+    const key = JSON.stringify([appId,suite,name]);
+    if (id > (newest.get(key)?.id ?? 0)) newest.set(key,{id,green:status === 'completed' && conclusion === 'success',
+      sonar:name === SONAR_CHECK && appId === SONAR_APP_ID});
+  }
+  let sonar = false;
+  for (const run of newest.values()) {
+    if (!run.green) return refuse();
+    sonar ||= run.sonar;
   }
   if (!sonar) refuse();
 }
