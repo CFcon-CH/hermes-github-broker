@@ -154,7 +154,12 @@ has an author or committer email outside the allowed bot emails or touches
 limit applies to commits reachable from `sha` but not from either the remote
 default branch tip or the existing remote branch tip. For a new branch, only
 the remote default branch tip is excluded. Both remote tips
-come from GitHub's API readback, never from a ref of the checkout. Every git call uses system Git from a fixed path, never
+come from GitHub's API readback, never from a ref of the checkout. When the
+checkout does not contain the object of one of these tips, the refusal carries
+the fixed reason `base-unavailable`: fetch the default branch (and the remote
+branch, if it exists) into the checkout, for example with
+`git fetch origin <default branch>`, and repeat the push with a new operationId.
+No check is relaxed, and every other `branch.push` refusal stays without a reason. Every git call uses system Git from a fixed path, never
 from `PATH`: `C:\Program Files\Git\cmd\git.exe` or `...\bin\git.exe` on
 Windows, `/usr/bin/git` or `/usr/local/bin/git` elsewhere (owned by root and its
 directory too, neither writable by group or others). Without one, `branch.push`

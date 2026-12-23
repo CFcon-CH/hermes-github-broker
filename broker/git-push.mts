@@ -191,6 +191,8 @@ export const pushHandler: Handler = {
       // Both bases come from GitHub's readback, never from a ref of the caller's checkout.
       const current=await remoteSha(c,branch,sha,'target-refused'), base=await remoteSha(c,main,sha,'target-refused');
       if (!base) fail('target-refused');
+      // A remote tip whose object the checkout lacks is named, by existence alone: fetching that branch provides it.
+      if ([base,current].some(tip=>tip && repo.git(['cat-file','-e',tip])===undefined)) fail('target-refused','base-unavailable');
       // Bot authorship, workflows and fast-forward, enforced here independently of the runtime.
       /* c8 ignore next */ // Defensive: validatePolicy always sets authorEmails.
       checkRange(repo.git,repo.read,{sha,base,current,emails:c.identity.authorEmails ?? []});

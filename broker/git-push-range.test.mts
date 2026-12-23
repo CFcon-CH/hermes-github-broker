@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
+import { randomUUID } from 'node:crypto';
 import { email, stubWindowsAcl } from './flow.fixture.mts';
 import { g, isolateProcess, pushSetup } from './git-push.fixture.mts';
 
@@ -60,9 +61,44 @@ test('branch.push refuses an existing remote tip unavailable in the local checko
   const oldHead = g(other, 'rev-parse', 'HEAD');
   assert.throws(() => g(r.work, 'rev-parse', '--verify', '-q', `${oldHead}^{commit}`));
 
-  assert.equal((await push({sha})).error, 'target-refused');
+  const result = await push({sha});
+  assert.equal(result.error, 'target-refused');
+  assert.equal(result.reason, 'base-unavailable');
   assert.equal(r.remote('feat/x'), oldHead);
   assert.equal(server.refused + server.authorized.length, 0);
+});
+
+test('branch.push names base-unavailable when the checkout lacks the remote default branch tip, and pushes after a fetch', async t => {
+  const { r, push, sha, server } = await pushSetup(t, 'codex');
+  const other = path.join(r.base, 'other');
+  g(r.base, 'clone', '-q', r.bare, other);
+  g(other, '-c', 'user.name=synthetic', '-c', `user.email=${maintainer}`,
+    'commit', '-q', '--allow-empty', '-m', 'remote-only update');
+  g(other, 'push', '-q', r.bare, 'HEAD:refs/heads/main');
+  const tip = g(other, 'rev-parse', 'HEAD');
+  assert.throws(() => g(r.work, 'cat-file', '-e', tip));
+
+  const result = await push({sha});
+  assert.equal(result.error, 'target-refused');
+  assert.equal(result.reason, 'base-unavailable');
+  assert.equal(JSON.stringify(result).includes(tip), false);
+  assert.equal(r.remote('feat/x'), undefined);
+  assert.equal(server.refused + server.authorized.length, 0);
+
+  // Fetching the object alone, without moving any local ref, is enough.
+  g(r.work, 'fetch', '-q', r.bare, 'main');
+  const retried = await push({sha, operationId: randomUUID()});
+  assert.equal(retried.ok, true, JSON.stringify(retried));
+  assert.equal(r.remote('feat/x'), sha);
+});
+
+test('branch.push refusals for a foreign commit or a sha unknown to the checkout carry no reason', async t => {
+  const { r, push } = await pushSetup(t, 'codex');
+  for (const sha of [r.commit('src/foreign.txt', maintainer), 'd'.repeat(40)]) {
+    const result = await push({sha, operationId: randomUUID()});
+    assert.equal(result.error, 'target-refused');
+    assert.equal(result.reason, undefined);
+  }
 });
 
 test('branch.push excludes default-branch history when a topic merges it', async t => {

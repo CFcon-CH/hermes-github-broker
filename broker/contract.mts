@@ -17,7 +17,7 @@ export type ErrorCode = typeof ERROR_CODES[number];
 /** Fixed target refusal reasons, without provider text. */
 export const REFUSAL_REASONS = ['default-branch','pull-list-incomplete','open-pull-request','pull-not-found','pull-not-closed','foreign-head','pull-head-mismatch',
   'foreign-author','open-base-pull-request','branch-rules','pull-ref-mismatch','protected-branch','head-moved','unexpected-answer',
-  'pull-not-open-draft','workflow-incomplete','workflow-unbound','workflow-not-green','checks-not-green'] as const;
+  'pull-not-open-draft','workflow-incomplete','workflow-unbound','workflow-not-green','checks-not-green','base-unavailable'] as const;
 export type RefusalReason = typeof REFUSAL_REASONS[number];
 /** Fixed classes of a failed provider answer, without provider text. */
 export const TRANSPORT_DETAILS = ['http-401','http-403','http-404','http-409','http-422','http-429','http-4xx','http-5xx',
