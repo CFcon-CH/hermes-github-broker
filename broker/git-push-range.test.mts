@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { email, stubWindowsAcl } from './flow.fixture.mts';
@@ -117,6 +118,59 @@ test('branch.push refuses without a reason when the git probe fails although the
   const retried = await push({sha, operationId: randomUUID()});
   assert.equal(retried.ok, true, JSON.stringify(retried));
   assert.equal(r.remote('feat/x'), sha);
+});
+
+test('branch.push refuses without a reason when a remote tip is present in the checkout as a loose object with a corrupted header', async t => {
+  const { r, push, sha, server } = await pushSetup(t, 'codex');
+  // The remote default branch tip is a loose object of the checkout, which the broker's clean repository borrows.
+  const file = path.join(r.work, '.git', 'objects', r.main.slice(0, 2), r.main.slice(2));
+  const intact = fs.readFileSync(file);
+  assert.equal(g(r.work, 'count-objects', '-v').includes('in-pack: 0'), true);
+  fs.rmSync(file);
+  fs.writeFileSync(file, zlib.deflateSync(Buffer.from('garbage header without a terminator')));
+
+  // Git answers `<sha> missing` for it and complains only on stderr: the object is present, so no fetch would help.
+  const result = await push({sha});
+  assert.equal(result.error, 'target-refused');
+  assert.equal(result.reason, undefined);
+  assert.equal(r.remote('feat/x'), undefined);
+  assert.equal(server.refused + server.authorized.length, 0);
+
+  // The same push with the intact object is admitted: the corruption alone caused the refusal.
+  fs.rmSync(file);
+  fs.writeFileSync(file, intact);
+  const retried = await push({sha, operationId: randomUUID()});
+  assert.equal(retried.ok, true, JSON.stringify(retried));
+  assert.equal(r.remote('feat/x'), sha);
+});
+
+test('branch.push probes identical default and topic branch tips: admitted when the checkout holds the commit', async t => {
+  const { r, push, sha } = await pushSetup(t, 'codex');
+  g(r.work, 'push', '-q', r.bare, `${r.main}:${topic}`);
+  assert.equal(r.remote('feat/x'), r.remote('main'));
+
+  const result = await push({sha});
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(r.remote('feat/x'), sha);
+});
+
+test('branch.push probes identical default and topic branch tips: base-unavailable when the checkout lacks the commit', async t => {
+  const { r, push, sha, server } = await pushSetup(t, 'codex');
+  const other = path.join(r.base, 'other');
+  g(r.base, 'clone', '-q', r.bare, other);
+  g(other, '-c', 'user.name=synthetic', '-c', `user.email=${maintainer}`,
+    'commit', '-q', '--allow-empty', '-m', 'remote-only update');
+  g(other, 'push', '-q', r.bare, 'HEAD:refs/heads/main', `HEAD:${topic}`);
+  const tip = g(other, 'rev-parse', 'HEAD');
+  assert.equal(r.remote('feat/x'), tip);
+  assert.equal(r.remote('main'), tip);
+  assert.throws(() => g(r.work, 'cat-file', '-e', tip));
+
+  const result = await push({sha});
+  assert.equal(result.error, 'target-refused');
+  assert.equal(result.reason, 'base-unavailable');
+  assert.equal(r.remote('feat/x'), tip);
+  assert.equal(server.refused + server.authorized.length, 0);
 });
 
 test('branch.push refusals for a foreign commit or a sha unknown to the checkout carry no reason', async t => {
