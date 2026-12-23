@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { fail, objectFormat, pickIds, refName, sameObjectFormat } from './contract.mts';
 import type { Runtime } from './contract.mts';
@@ -94,11 +94,15 @@ export function cleanRepo(cwd:string, root:string, sha:string):CleanRepo {
     /* c8 ignore next */ // cat-file --batch reports missing objects inline; only a crashed git throws.
     catch { return undefined; }
   };
-  // One line per object: its type, or `<sha> missing`. Any failure of the git child is no answer, never an absent object.
+  // One line per requested object, each ended by a newline: its type, or `<sha> missing`. Git answers `missing` with
+  // exit status 0 for a loose object it holds but cannot parse, and says so only on stderr, which is read here and never
+  // returned or logged. Any failure of the git child, any stderr output or any other output form is no answer, never an
+  // absent object.
   const types:CleanRepo['types']=shas=>{
     const exe=trustedGit();
-    try { return execFileSync(exe,['--git-dir',dir,'cat-file','--batch-check=%(objecttype)'],{cwd:dir,env:cleanEnv(dir),input:`${shas.join('\n')}\n`,encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:1024*1024,stdio:['pipe','pipe','ignore']}).trim().split('\n'); }
-    catch { return undefined; }
+    const r=spawnSync(exe,['--git-dir',dir,'cat-file','--batch-check=%(objecttype)'],{cwd:dir,env:cleanEnv(dir),input:`${shas.join('\n')}\n`,encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:1024*1024,stdio:['pipe','pipe','pipe']});
+    if (r.error || r.status!==0 || r.stderr!=='' || !r.stdout.endsWith('\n') || r.stdout.includes('\r') || r.stdout.split('\n').length!==shas.length+1) return undefined;
+    return r.stdout.slice(0,-1).split('\n');
   };
   return {dir,toplevel,dispose,read,types,git:args=>git(dir,['--git-dir',dir,...args],cleanEnv(dir))};
 }
@@ -197,8 +201,9 @@ export const pushHandler: Handler = {
       // Both bases come from GitHub's readback, never from a ref of the caller's checkout.
       const current=await remoteSha(c,branch,sha,'target-refused'), base=await remoteSha(c,main,sha,'target-refused');
       if (!base) fail('target-refused');
-      // A remote tip whose object the checkout lacks is named, only on git's own answer `<sha> missing`: fetching that
-      // branch provides it. A failed or timed out probe, or any other answer, proves nothing and refuses without a reason.
+      // A remote tip whose object the checkout lacks is named, only on git's own silent answer `<sha> missing`: fetching
+      // that branch provides it. A failed or timed out probe, one git commented on stderr (a present but unreadable
+      // object also reads `missing`), or any other answer proves nothing and refuses without a reason.
       const tips=[base,current].filter(tip=>tip!==undefined), seen=repo.types(tips);
       if (seen?.length!==tips.length || tips.some((tip,i)=>seen[i]!=='commit' && seen[i]!==`${tip} missing`)) fail('target-refused');
       if (seen.some(type=>type!=='commit')) fail('target-refused','base-unavailable');
