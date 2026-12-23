@@ -32,7 +32,8 @@ flowchart LR
 `broker.mts` runs one flow for every operation: policy, admission, key,
 authentication with the exact permission set from `operations.mts`, then the
 operation's handler for preflight, mutation, known IDs, readback and public IDs.
-Claude `pr.merge` admission uses `pull_requests: read` and `checks: read`.
+Claude `pr.merge` admission uses `pull_requests: read`, `checks: read` and
+`actions: read`.
 Private `pr.merge` adds `pull_requests: read` for admission and readback,
 including standalone `verify`. Private `branch.delete` adds it for admission
 only: standalone `verify` reads the branch ref. The separate Git credential

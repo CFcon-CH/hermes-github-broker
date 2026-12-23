@@ -11,13 +11,16 @@ import { run as claude } from './github-claude.mts';
 import { run as codex } from './github-codex.mts';
 import { run as qwen } from './github-qwen.mts';
 import { validatePolicy } from './config.mts';
+import { transport } from './transport.mts';
 stubWindowsAcl();
 type T = {after:(fn:()=>void)=>void};
 const repository = 'example/project', HEAD = 'a'.repeat(40);
 const actor = (i:number) => ({...BOTS[i],type:'Bot'});
+// The green CI run (id 2) of the default snapshot, next to the green Sonar run (id 1).
+const ciRun = (sha:string) => ({id:2,head_sha:sha,name:'CI',app:{id:15368},check_suite:{id:12},status:'completed',conclusion:'success'});
 const snapshot = (sha:string) => ({checks:{total_count:2,check_runs:[
   {id:1,head_sha:sha,name:'SonarCloud Code Analysis',app:{id:12526},check_suite:{id:11},status:'completed',conclusion:'success'},
-  {id:2,head_sha:sha,name:'CI',app:{id:15368},check_suite:{id:12},status:'completed',conclusion:'success'},
+  ciRun(sha),
 ] as unknown[]}, files:[{filename:'src/widget.mts',status:'added'}] as unknown[],
 reviews:[{user:actor(1),state:'APPROVED',commit_id:sha}] as unknown[]});
 const baseSHA = (sha:string) => 'c'.repeat(sha.length);
@@ -34,11 +37,18 @@ function setup(t:T, edit:(p:Record<string,any>)=>void=withMerge('rebase'), pr:Re
   const compare:Record<string,unknown>={base_commit:{sha:base},merge_base_commit:{sha:base},total_commits:1,commits:[{sha}]};
   const details:Record<string,unknown>={sha,parents:[{sha:base}],files:[{filename:'src/widget.mts',status:'added'}]};
   const commits = new Map<string,Record<string,unknown>>([[sha,details]]);
-  const responses = {compare, details, commits, afterReviews:()=>{}};
+  // Actions job answers by job ID (the check run ID) and the IDs that were looked up, in order.
+  const responses = {compare, details, commits, afterReviews:()=>{}, jobs:new Map<number,unknown>(), lookups:[] as number[]};
   const fetcher:typeof fetch=(url,init)=>{
     const endpoint=new URL(String(url));
     if (endpoint.pathname.endsWith(`/commits/${sha}/check-runs`) && endpoint.search==='?filter=all&per_page=100') return Promise.resolve(Response.json(evidence.checks));
     if (endpoint.pathname.endsWith(`/compare/${base}...${sha}`) && endpoint.search==='?per_page=10&page=1') return Promise.resolve(Response.json({...compare,files:evidence.files}));
+    const job=new RegExp(`^/repos/${slug}/actions/jobs/([1-9][0-9]*)$`).exec(endpoint.pathname);
+    if (job && !endpoint.search && (init?.method ?? 'GET')==='GET') {
+      const id=Number(job[1]);
+      responses.lookups.push(id);
+      return Promise.resolve(responses.jobs.has(id)?Response.json(responses.jobs.get(id)):Response.json({message:'Not Found'},{status:404}));
+    }
     const commit=commits.get(endpoint.pathname.split('/').at(-1)!);
     if (endpoint.pathname.startsWith(`/repos/${slug}/commits/`) && commit && !endpoint.search) return Promise.resolve(Response.json(commit));
     if (endpoint.pathname.endsWith('/pulls/80/reviews') && endpoint.search==='?per_page=100') {
@@ -59,7 +69,7 @@ test('Claude pr.merge verification requests exactly contents:write on a public r
   const s=setup(t), operationId=randomUUID();
   assert.equal((await s.merge(operationId)).ok,true);
   assert.equal((await s.verify(operationId)).ok,true);
-  assert.deepEqual(s.tokens(),[{contents:'write',pull_requests:'read',checks:'read'},{contents:'write'}]);
+  assert.deepEqual(s.tokens(),[{contents:'write',pull_requests:'read',checks:'read',actions:'read'},{contents:'write'}]);
 });
 test('Claude refuses a red exact-head check before sending a merge or writing a receipt',async t=>{
   const s=setup(t);
@@ -122,62 +132,183 @@ test('Claude refuses incomplete, duplicate, foreign, pending and untrusted Sonar
   }
 });
 // Further runs next to the green Sonar run (id 1); `ci` is the green CI run (id 2) of the default snapshot.
-const ci = {id:2,head_sha:HEAD,name:'CI',app:{id:15368},check_suite:{id:12},status:'completed',conclusion:'success'};
-function withRuns(t:T, ...runs:Record<string,unknown>[]) {
+const ci = ciRun(HEAD);
+type Check = Record<string,unknown>;
+function withRuns(t:T, ...runs:Check[]) {
   const s=setup(t);
   s.evidence.checks.check_runs.splice(1,1,...runs);
   s.evidence.checks.total_count=1+runs.length;
   return s;
 }
+// The Actions job answer of a check run: the same ID, head and name, in workflow run 900.
+const job = (run:Check, run_attempt:unknown, over:Check={}) => ({id:run.id,run_id:900,run_attempt,head_sha:run.head_sha,name:run.name,...over});
+/** `runs` as successive attempts 1, 2, ... of one job, in the given order; `over` changes single job answers by check run ID. */
+function attempts(t:T, runs:Check[], over:Record<number,Check>={}) {
+  const s=withRuns(t,...runs);
+  runs.forEach((run,i)=>s.responses.jobs.set(run.id as number,job(run,i+1,over[run.id as number])));
+  return s;
+}
+const orders = <X,>(a:X, b:X) => [[a,b],[b,a]];
+const sorted = (ids:number[]) => [...ids].sort((a,b)=>a-b);
 test('Claude refuses a check run without a valid app, check suite or name, even a superseded one',async t=>{
   for (const check of [{app:null},{app:{}},{app:{id:0}},{app:{id:'15368'}},{check_suite:undefined},{check_suite:null},{check_suite:{}},
     {check_suite:{id:0}},{check_suite:{id:'12'}},{name:''},{name:null},{name:7}]) {
     // The malformed entry is an older attempt of CI; a well-formed green re-run follows it.
-    await noMerge(withRuns(t,{...ci,...check},{...ci,id:3}),JSON.stringify(check));
+    const s=withRuns(t,{...ci,...check},{...ci,id:3});
+    await noMerge(s,JSON.stringify(check));
+    assert.deepEqual(s.responses.lookups,[]);
   }
 });
-test('a failed check run that was re-run successfully in the same check suite merges, in either response order',async t=>{
+test('a superseded attempt with another head SHA refuses before any job lookup, in either response order',async t=>{
+  const failed={...ci,conclusion:'failure',head_sha:'d'.repeat(40)}, rerun={...ci,id:3};
+  for (const runs of orders(failed,rerun)) {
+    const s=attempts(t,runs);
+    await noMerge(s,JSON.stringify(runs));
+    assert.deepEqual(s.responses.lookups,[]);
+  }
+});
+test('a failed Actions job that was re-run successfully as a newer attempt of the same job merges, in either response order',async t=>{
   // The real case: a job failed on HTTP 429 and "re-run failed jobs" created a newer green run of the same name.
   const failed={...ci,id:158845794711,conclusion:'failure'}, rerun={...ci,id:158936092807};
-  for (const runs of [[failed,rerun],[rerun,failed]]) {
+  for (const runs of orders(failed,rerun)) {
     const s=withRuns(t,...runs);
+    s.responses.jobs.set(failed.id,job(failed,1)).set(rerun.id,job(rerun,2));
     assert.equal((await s.merge()).ok,true);
     assert.equal(s.puts().length,1);
+    assert.deepEqual(sorted(s.responses.lookups),[failed.id,rerun.id]);
+  }
+  // Three attempts: only the third decides.
+  const three=attempts(t,[{...ci,conclusion:'failure'},{...ci,id:3,conclusion:'cancelled'},{...ci,id:4}]);
+  assert.equal((await three.merge()).ok,true);
+  assert.deepEqual(three.responses.lookups,[2,3,4]);
+});
+test('same-named sibling jobs of one attempt are never superseded, even when the green one has the higher ID',async t=>{
+  // A matrix with a fixed job name: both jobs are in one check suite under one name.
+  const red={...ci,conclusion:'failure'}, green={...ci,id:3};
+  for (const runs of orders(red,green)) {
+    for (const attempt of [1,2]) {
+      const s=withRuns(t,...runs);
+      s.responses.jobs.set(red.id,job(red,attempt)).set(green.id,job(green,attempt));
+      await noMerge(s,`siblings of attempt ${attempt}`);
+    }
+    // Two siblings of attempt 1 beside a green attempt 2 of one of them still refuse.
+    const s=withRuns(t,...runs,{...ci,id:4});
+    s.responses.jobs.set(red.id,job(red,1)).set(green.id,job(green,1)).set(4,job({...ci,id:4},2));
+    await noMerge(s,'siblings beside a re-run');
   }
 });
-test('the newest run of an app, check suite and name decides: a newer red, running or queued run refuses, in either response order',async t=>{
+test('green same-named runs need no proof: sibling jobs and repeated attempts that are all green merge without a job lookup',async t=>{
+  const s=withRuns(t,ci,{...ci,id:3},{...ci,id:4});
+  assert.equal((await s.merge()).ok,true);
+  assert.deepEqual(s.responses.lookups,[]);
+});
+test('the newest attempt decides: a newer red, running or queued attempt refuses, in either response order',async t=>{
   for (const older of [{},{conclusion:'failure'}]) for (const newer of [{conclusion:'failure'},{conclusion:'cancelled'},{conclusion:'skipped'},
     {status:'in_progress',conclusion:null},{status:'queued',conclusion:null}]) {
     const first={...ci,...older}, second={...ci,id:3,...newer};
-    for (const runs of [[first,second],[second,first]]) await noMerge(withRuns(t,...runs),JSON.stringify(runs));
+    for (const runs of orders(first,second)) {
+      const s=withRuns(t,...runs);
+      s.responses.jobs.set(2,job(first,1)).set(3,job(second,2));
+      await noMerge(s,JSON.stringify(runs));
+      assert.deepEqual(sorted(s.responses.lookups),[2,3]);
+    }
   }
+});
+test('a job answer that does not prove a newer attempt of the same job refuses',async t=>{
+  const failed={...ci,conclusion:'failure'}, rerun={...ci,id:3};
+  const cases:readonly [string,Record<number,Check>][]=[
+    ['another job ID',{3:{id:4}}],['a missing job ID',{2:{id:undefined}}],['a job ID as text',{3:{id:'3'}}],
+    ['another head SHA',{3:{head_sha:'d'.repeat(40)}}],['a missing head SHA',{2:{head_sha:undefined}}],
+    ['another workflow run',{3:{run_id:901}}],['another workflow run on the older attempt',{2:{run_id:901}}],
+    ['a missing workflow run',{2:{run_id:undefined},3:{run_id:undefined}}],['a workflow run of zero',{2:{run_id:0},3:{run_id:0}}],
+    ['a workflow run as text',{2:{run_id:'900'},3:{run_id:'900'}}],['a missing workflow run on the newer attempt',{3:{run_id:undefined}}],
+    ['another job name',{3:{name:'ci'}}],['a missing job name',{2:{name:undefined}}],
+    ['a missing attempt',{3:{run_attempt:undefined}}],['a missing attempt on the older run',{2:{run_attempt:undefined}}],
+    ['an attempt of zero',{2:{run_attempt:0}}],['a negative attempt',{2:{run_attempt:-1}}],['a fractional attempt',{3:{run_attempt:1.5}}],
+    ['an attempt as text',{3:{run_attempt:'2'}}],['an attempt of null',{3:{run_attempt:null}}],
+    // The green run has the higher ID but the lower attempt: the highest attempt is not the highest ID.
+    ['the highest attempt on the lower ID',{2:{run_attempt:2},3:{run_attempt:1}}],
+  ];
+  for (const [detail,over] of cases) for (const runs of orders(failed,rerun)) await noMerge(attempts(t,runs,over),detail);
+  // A green highest attempt on the lower ID refuses as well: the red run with the higher ID is not proven older.
+  for (const runs of orders({...ci},{...ci,id:3,conclusion:'failure'})) await noMerge(attempts(t,runs,{2:{run_attempt:2},3:{run_attempt:1}}),'green lower ID');
+  // No answer at all, an answer that is not an object and an empty object refuse.
+  for (const answer of [undefined,null,[],{}]) for (const runs of orders(failed,rerun)) {
+    const s=attempts(t,runs);
+    if (answer===undefined) s.responses.jobs.delete(3); else s.responses.jobs.set(3,answer);
+    const result=await s.merge();
+    assert.equal(result.ok,false,JSON.stringify(answer));
+    assert.equal(s.puts().length,0);
+    assert.deepEqual(s.receipts(),[]);
+  }
+});
+test('runs of an app other than GitHub Actions are never superseded: a red run beside a newer green one refuses without a job lookup',async t=>{
+  for (const app of [{id:15369},{id:12526},{id:1}]) {
+    const red={...ci,app,conclusion:'failure'}, green={...ci,app,id:3};
+    for (const runs of orders(red,green)) {
+      const s=attempts(t,runs);
+      await noMerge(s,JSON.stringify(app));
+      assert.deepEqual(s.responses.lookups,[]);
+    }
+  }
+});
+test('a single red, running or queued Actions run refuses without a job lookup',async t=>{
+  for (const state of [{conclusion:'failure'},{status:'in_progress',conclusion:null},{status:'queued',conclusion:null}]) {
+    const s=attempts(t,[{...ci,...state}]);
+    await noMerge(s,JSON.stringify(state));
+    assert.deepEqual(s.responses.lookups,[]);
+  }
+});
+test('at most 20 job lookups: 20 merge, 21 refuse before any job request',async t=>{
+  // Re-run jobs J0..J9, two attempts each, are 20 lookups; one more attempt of J0 is the 21st.
+  const pairs=Array.from({length:10},(_,i)=>[{...ci,id:10+i,name:`J${i}`,conclusion:'failure'},{...ci,id:30+i,name:`J${i}`}]).flat();
+  const within=withRuns(t,...pairs);
+  for (const run of pairs) within.responses.jobs.set(run.id,job(run,run.id<30?1:2));
+  assert.equal((await within.merge()).status,'verified');
+  assert.equal(within.responses.lookups.length,20);
+  const third={...ci,id:50,name:'J0'}, beyond=withRuns(t,...pairs,third);
+  for (const run of pairs) beyond.responses.jobs.set(run.id,job(run,run.id<30?1:2));
+  beyond.responses.jobs.set(50,job(third,3));
+  await noMerge(beyond,'21 lookups');
+  assert.deepEqual(beyond.responses.lookups,[]);
 });
 test('a green run from another app, in another check suite or under another name does not supersede a red run',async t=>{
   const red={...ci,conclusion:'failure'};
   for (const other of [{app:{id:15369}},{check_suite:{id:13}},{name:'ci'}]) {
     const green={...ci,id:3,...other};
-    for (const runs of [[red,green],[green,red]]) await noMerge(withRuns(t,...runs),JSON.stringify(other));
+    for (const runs of orders(red,green)) {
+      const s=attempts(t,runs);
+      await noMerge(s,JSON.stringify(other));
+      assert.deepEqual(s.responses.lookups,[]);
+    }
   }
 });
 test('group keys do not collide: a green run whose app and suite ids concatenate like those of a red run does not supersede it',async t=>{
   await noMerge(withRuns(t,{...ci,conclusion:'failure'},{...ci,id:3,app:{id:1536},check_suite:{id:812}}),'15368+12 against 1536+812');
 });
-test('the Sonar requirement is met only by a deciding run',async t=>{
-  const sonar=(s:ReturnType<typeof setup>)=>s.evidence.checks.check_runs[0] as Record<string,unknown>;
-  // A superseded green Sonar run under a newer red one refuses; in either order.
-  for (const reverse of [false,true]) {
+test('the Sonar requirement is met only by a deciding run, and a Sonar run is never superseded',async t=>{
+  const sonar=(s:ReturnType<typeof setup>)=>s.evidence.checks.check_runs[0] as Check;
+  // A red Sonar run beside a green one refuses, whichever is newer and in either response order.
+  for (const newerRed of [true,false]) for (const reverse of [false,true]) {
     const s=withRuns(t,ci);
-    s.evidence.checks.check_runs.push({...sonar(s),id:3,conclusion:'failure'});
+    s.evidence.checks.check_runs.push({...sonar(s),id:3,...(newerRed?{conclusion:'failure'}:{})});
+    if (!newerRed) sonar(s).conclusion='failure';
     s.evidence.checks.total_count=3;
     if (reverse) s.evidence.checks.check_runs.reverse();
-    await noMerge(s,`red Sonar re-run, reverse ${reverse}`);
+    await noMerge(s,`newer Sonar run red ${newerRed}, reverse ${reverse}`);
+    assert.deepEqual(s.responses.lookups,[]);
   }
-  // A red Sonar run superseded by a newer green one merges.
+  // Two green Sonar runs merge, as before supersession existed.
   const s=withRuns(t,ci);
   s.evidence.checks.check_runs.push({...sonar(s),id:3});
-  sonar(s).conclusion='failure';
   s.evidence.checks.total_count=3;
   assert.equal((await s.merge()).ok,true);
+  // A re-run CI job never stands in for Sonar: without a Sonar run nothing is looked up.
+  const none=attempts(t,[{...ci,conclusion:'failure'},{...ci,id:3}]);
+  none.evidence.checks.check_runs.shift();
+  none.evidence.checks.total_count=2;
+  await noMerge(none,'no Sonar run');
+  assert.deepEqual(none.responses.lookups,[]);
 });
 test('Claude refuses workflow deltas, invalid rename evidence, and incomplete exact-base comparisons',async t=>{
   for (const files of [null,[],[null],[{filename:'.github/workflows/ci.yml',status:'added'}],
@@ -369,12 +500,12 @@ test('policy admits pr.merge for the exact runtime name claude only: case varian
     assert.throws(()=>validatePolicy(policy,runtime as never,request),{message:'policy-invalid'},JSON.stringify(runtime));
   }
 });
-test('a private hermes- repository merges with Checks and PR read, and verify needs only PR read',async t=>{
+test('a private hermes- repository merges with Checks, Actions and PR read, and verify needs only PR read',async t=>{
   const s=setup(t,withMerge('rebase'),{},true), operationId=randomUUID();
   assert.equal((await s.merge(operationId)).status,'verified');
   assert.equal((await s.verify(operationId)).status,'verified');
   assert.deepEqual(s.tokens(),
-    [{contents:'write',pull_requests:'read',checks:'read'},{contents:'write',pull_requests:'read'}]);
+    [{contents:'write',pull_requests:'read',checks:'read',actions:'read'},{contents:'write',pull_requests:'read'}]);
   assert.equal(s.puts().length,1);
 });
 for (const method of ['rebase','squash']) test(`Claude pr.merge merges at the head with the ${method} policy method, verifies and never replays`,async t=>{
@@ -383,7 +514,7 @@ for (const method of ['rebase','squash']) test(`Claude pr.merge merges at the he
   assert.equal(result.ok,true,JSON.stringify(result));assert.equal(result.operation,'pr.merge');assert.equal(result.status,'verified');
   assert.equal(result.prNumber,80);assert.equal(result.targetId,8000);assert.equal(result.mergeSha,MERGED);assert.equal(result.attribution,'bot-actor');
   assert.deepEqual(s.puts().map(c=>[c.url,c.body]),[['/repos/example/project/pulls/80/merge',{sha:HEAD,merge_method:method}]]);
-  assert.deepEqual(s.tokens(),[{contents:'write',pull_requests:'read',checks:'read'}]);
+  assert.deepEqual(s.tokens(),[{contents:'write',pull_requests:'read',checks:'read',actions:'read'}]);
   assert.deepEqual(s.api.mutations().map(c=>c.method),['PUT']);
   assert.equal((await s.merge(operationId)).ok,true);assert.equal((await s.verify(operationId)).ok,true);
   assert.equal(s.puts().length,1);
@@ -512,11 +643,24 @@ test('pr.merge readback checks merge_commit_sha only when GitHub returns it',asy
   for (const commit of [{}, {merge_commit_sha:null}, {merge_commit_sha:'b'.repeat(40)}]) await mergeHandler.readback(ctx({...merged, ...commit}), receipt);
   for (const bad of ['not-a-sha', 'b'.repeat(39), 'B'.repeat(40), 42]) await assert.rejects(()=>mergeHandler.readback(ctx({...merged, merge_commit_sha:bad}), receipt), {message:'verification-failed'}, String(bad));
 });
-test('the request budget covers the longest admitted history: ten linear commits merge and read back',async t=>{
-  const s=setup(t), base=baseSHA(HEAD);
+test('the request budget covers the longest admitted history and proof: ten linear commits and 20 job lookups merge and read back',async t=>{
+  const pairs=Array.from({length:10},(_,i)=>[{...ci,id:10+i,name:`J${i}`,conclusion:'failure'},{...ci,id:30+i,name:`J${i}`}]).flat();
+  const s=withRuns(t,...pairs), base=baseSHA(HEAD);
+  for (const run of pairs) s.responses.jobs.set(run.id,job(run,run.id<30?1:2));
   const ids=Array.from({length:9},(_,i)=>String(i+1).repeat(40)).concat([HEAD]);
   s.responses.compare.total_commits=10; s.responses.compare.commits=ids.map(sha=>({sha}));
   ids.forEach((sha,i)=>s.responses.commits.set(sha,{sha,parents:[{sha:i?ids[i-1]:base}],files:[{filename:'src/widget.mts',status:'added'}]}));
   assert.equal((await s.merge()).status,'verified');
   assert.equal(s.puts().length,1);
+  assert.equal(s.responses.lookups.length,20);
+});
+test('transport admits the job lookup only as a plain GET',async()=>{
+  let count=0;
+  const http=transport(async()=>{count++;return Response.json({});}), endpoint=`/repos/${repository}/actions/jobs/7`;
+  await http('GET',endpoint,'synthetic');
+  assert.equal(count,1);
+  for (const [method,body,absent,list] of [['POST'],['PUT'],['PATCH'],['GET',{}],['GET',undefined,true],['GET',undefined,false,true]] as const) {
+    await assert.rejects(http(method,endpoint,'synthetic',body,absent,list),{message:'transport-failed'},JSON.stringify([method,body,absent,list]));
+  }
+  assert.equal(count,1);
 });

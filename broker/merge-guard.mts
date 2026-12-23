@@ -1,37 +1,61 @@
 import { fail, isBotActor, positive, sameObjectFormat } from './contract.mts';
-import { MERGE_COMMITS, MERGE_PAGE } from './transport.mts';
+import { MERGE_COMMITS, MERGE_JOBS, MERGE_PAGE } from './transport.mts';
 import { kanbanVerdict } from './merge-kanban.mts';
 import type { Context } from './operations.mts';
 
 export type Data = Record<string,unknown>;
 export const data = (value:unknown):Data => (value ?? {}) as Data;
-const SONAR_APP_ID = 12526;
+const SONAR_APP_ID = 12526, ACTIONS_APP_ID = 15368;
 const SONAR_CHECK = 'SonarCloud Code Analysis';
 const WORKFLOW = /^\.github\/workflows(?:\/|$)/i;
 const refuse = ():never => fail('target-refused');
+
+type Run = {id:number; name:string; app:number; green:boolean; sonar:boolean};
+// Proof from the Actions job API that the runs of one group are attempts of one job, never siblings of one attempt:
+// an Actions job ID is its check run ID. Returns the run of the highest attempt, which must also carry the highest ID.
+async function newestAttempt(c:Context, sha:string, group:Run[]):Promise<Run> {
+  const attempts = new Set<number>();
+  let run:unknown, top = 0, newest = group[0];
+  for (const entry of group) {
+    const job = await c.http('GET',`/repos/${c.repo.slug}/actions/jobs/${entry.id}`,c.token), attempt = job.run_attempt;
+    run ??= job.run_id;
+    if (job.id !== entry.id || job.head_sha !== sha || job.name !== entry.name || !positive(job.run_id) || job.run_id !== run
+      || !positive(attempt) || attempts.has(attempt)) return refuse();
+    attempts.add(attempt);
+    if (attempt > top) { top = attempt; newest = entry; }
+  }
+  return group.some(entry=>entry.id > newest.id) ? refuse() : newest;
+}
 
 async function checkRuns(c:Context, sha:string):Promise<void> {
   const endpoint = `/repos/${c.repo.slug}/commits/${sha}/check-runs?filter=all&per_page=${MERGE_PAGE}`;
   const {total_count:count,check_runs:runs} = await c.http('GET',endpoint,c.token);
   if (!positive(count) || count > MERGE_PAGE || !Array.isArray(runs) || runs.length !== count) return refuse();
-  // filter=all also lists superseded attempts. Per app, check suite and name only the newest run (highest id) decides;
-  // a re-run job is a new check run in the same suite. Every entry, superseded or not, must still be well formed.
-  const ids = new Set<number>(), newest = new Map<string,{id:number,green:boolean,sonar:boolean}>();
+  // filter=all also lists superseded attempts. Runs are grouped by app, check suite and name, and every entry,
+  // superseded or not, must be well formed before anything else is decided.
+  const ids = new Set<number>(), groups = new Map<string,Run[]>();
   for (const item of runs) {
     const {id,head_sha,status,conclusion,name,app,check_suite} = data(item), appId = data(app).id, suite = data(check_suite).id;
     if (!positive(id) || ids.has(id) || head_sha !== sha || !positive(appId) || !positive(suite)
       || typeof name !== 'string' || !name) return refuse();
     ids.add(id);
-    const key = JSON.stringify([appId,suite,name]);
-    if (id > (newest.get(key)?.id ?? 0)) newest.set(key,{id,green:status === 'completed' && conclusion === 'success',
-      sonar:name === SONAR_CHECK && appId === SONAR_APP_ID});
+    const key = JSON.stringify([appId,suite,name]), run = {id,name,app:appId,green:status === 'completed' && conclusion === 'success',
+      sonar:name === SONAR_CHECK && appId === SONAR_APP_ID};
+    groups.set(key,[...groups.get(key) ?? [],run]);
   }
-  let sonar = false;
-  for (const run of newest.values()) {
-    if (!run.green) return refuse();
-    sonar ||= run.sonar;
+  // A group that is green throughout hides nothing and needs no supersession. Any other group refuses, unless it is a
+  // GitHub Actions group of several runs: there a red run may be superseded, but only by a proven newer attempt of the
+  // same job. A same-named sibling job of the same attempt lands in the same group and must never be superseded.
+  const disputed:Run[][] = [];
+  let sonar = false, lookups = 0;
+  for (const group of groups.values()) {
+    if (group.every(run=>run.green)) { sonar ||= group[0].sonar; continue; }
+    if (group.length === 1 || group[0].app !== ACTIONS_APP_ID) return refuse();
+    disputed.push(group);
+    lookups += group.length;
   }
-  if (!sonar) refuse();
+  if (!sonar || lookups > MERGE_JOBS) return refuse();
+  for (const group of disputed) if (!(await newestAttempt(c,sha,group)).green) return refuse();
 }
 
 function checkPaths(files:unknown[]):void {

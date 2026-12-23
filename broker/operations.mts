@@ -45,7 +45,8 @@ export const HANDLERS: Record<Operation, Handler> = {
 export function permissionsFor(operation:Operation, labels:boolean, privateRepo=false, verify=false, runtime?:Runtime):Permissions {
   if (operation==='tag.create') return {contents:verify?'read':'write'};
   if (operation.startsWith('issue.')) return {issues:'write'};
-  if (operation==='pr.merge' && runtime==='claude' && !verify) return {contents:'write',pull_requests:'read',checks:'read'};
+  // actions:read is for the job lookups that prove a re-run; requested always, so that admission has one path.
+  if (operation==='pr.merge' && runtime==='claude' && !verify) return {contents:'write',pull_requests:'read',checks:'read',actions:'read'};
   if (operation==='branch.push'||operation==='pr.merge'||operation==='branch.delete') {
     // Merge also reads the PR during verification; deletion only reads PRs at admission.
     if (privateRepo && (operation==='pr.merge' || operation==='branch.delete' && !verify)) return {contents:'write',pull_requests:'read'};

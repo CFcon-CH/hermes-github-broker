@@ -51,7 +51,7 @@ Git calls covered by each token:
 | `issue.*` | `issues: write` |
 | `branch.push` | `contents: write` |
 | `tag.create` | `contents: write`; standalone `verify` uses only `contents: read` |
-| `pr.merge` | `contents: write`, plus `pull_requests: read` for private repositories; Claude admission always adds `pull_requests: read` and `checks: read`. Standalone `verify` does not need Checks. |
+| `pr.merge` | `contents: write`, plus `pull_requests: read` for private repositories; Claude admission always adds `pull_requests: read`, `checks: read` and `actions: read` (the Actions job lookups that prove a re-run). Standalone `verify` needs neither Checks nor Actions. |
 | `branch.delete` | `contents: write`, plus `pull_requests: read` for admission on a private repository; standalone `verify` only reads the ref |
 | `pr.create` | `pull_requests: write`, plus `contents: read` for private creation (not standalone `verify`) and `issues: write` when labels are given |
 | `pr.update`, `pr.comment` | `pull_requests: write` |
@@ -302,20 +302,42 @@ Claude admission additionally requires the deciding check runs on that exact hea
 to be completed with `success`, including `SonarCloud Code Analysis` from the
 SonarCloud GitHub App (ID 12526). The broker reads every check run of the head,
 superseded attempts included, and groups them by GitHub App, check suite and name.
-In each group only the newest run (the highest check run ID) decides; older
-attempts are read and must be well formed, but their result does not count. A
-failed job that was re-run successfully in the same check suite therefore no longer
-refuses, while a newer run that failed or has not completed refuses even after an
-older success. A run from another App or in another check suite never supersedes: a
-failed run in another suite, for example a separately triggered workflow run, still
-refuses. Any run without a positive unique ID, the exact head SHA, an App ID, a
-check suite ID and a non-empty name refuses. It also refuses an incomplete check
+Any run without a positive unique ID, the exact head SHA, an App ID, a check suite
+ID and a non-empty name refuses, before anything else is decided and even when the
+run is superseded. Then each group is decided on its own:
+
+- A group whose runs are all green passes; nothing in it is superseded.
+- A group with a single run that is not green refuses.
+- A group of several runs of any App other than GitHub Actions (ID 15368) refuses
+  as soon as one of them is not green. Such runs, SonarCloud's included, are never
+  superseded.
+- A group of several GitHub Actions runs with a run that is not green passes only
+  with proof that its runs are successive attempts of one job. For every run of
+  the group the broker reads `GET /repos/{owner}/{repo}/actions/jobs/{id}` (an
+  Actions job ID is its check run ID) and requires the same ID, the exact head
+  SHA, the check run's name, a positive `run_attempt` and a positive `run_id`
+  that is the same for the whole group. All `run_attempt` values must differ. The
+  run of the highest attempt decides and must be green, and it must also carry
+  the highest check run ID of the group; otherwise the answers are inconsistent
+  and the merge refuses.
+
+A failed job that was re-run successfully therefore no longer refuses, while a
+newer attempt that failed or has not completed refuses even after an older
+success. Same-named sibling jobs of one attempt, for example a matrix with a fixed
+`name:`, share a group and a `run_attempt` and are never superseded: a red sibling
+refuses whatever the IDs. A run from another App, in another check suite or under
+another name never supersedes either: a failed run in another suite, for example
+a separately triggered workflow run, still refuses. One merge makes at most 20 job
+lookups, counted over all runs of all groups that need proof; more refuses before
+the first lookup. The SonarCloud requirement is met only by a deciding run. It
+also refuses an incomplete check
 inventory, workflow changes in the comparison or any incoming commit (including
 removals and either side of renames), and histories it cannot fully inspect. The bounded preflight accepts at
 most 100 check runs, 10 linear incoming commits, 299 net files and 29 files per
-commit. The broker does not rely on GitHub's default `latest` filter: it requests
-`filter=all` and applies the supersession rule above itself, so a red run is
-set aside only by a newer run of the same App, check suite and name. The PR author
+commit. The bound of 100 applies to the raw inventory, superseded attempts
+included: a head with more check runs refuses even when fewer would decide. The
+broker does not rely on GitHub's default `latest` filter: it requests
+`filter=all` and applies the rule above itself. The PR author
 must match a configured App's GitHub bot identity. Review
 evidence is a current `APPROVED` review of the same head by a different configured
 App bot, or an approved cross-review on the optional local Kanban board described

@@ -15,7 +15,7 @@ stubWindowsAcl();
 isolateProcess();
 test('branch.delete requests exactly contents:write and request budgets stay operation-specific',()=>{
   assert.deepEqual(permissionsFor('branch.delete',false),{contents:'write'});
-  assert.deepEqual(Object.entries(HANDLERS).filter(([,h])=>h.requests).map(([op,h])=>[op,h.requests]),[['pr.merge',22],['branch.delete',11],['pr.ready',13]]);
+  assert.deepEqual(Object.entries(HANDLERS).filter(([,h])=>h.requests).map(([op,h])=>[op,h.requests]),[['pr.merge',42],['branch.delete',11],['pr.ready',13]]);
 });
 test('the deletion is one leased delete refspec and nothing else',()=>{
   const args=pushArgs('!helper','https://github.com/example/project.git',`:refs/heads/${BRANCH}`,`refs/heads/${BRANCH}:${HEAD}`);
