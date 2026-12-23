@@ -1,6 +1,6 @@
 {
   "name": "hermes-github-broker",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "GitHub App broker for Hermes Agent. TypeScript runs directly on Node (type stripping, no build); tsc is the type check only.",
   "license": "Apache-2.0",
