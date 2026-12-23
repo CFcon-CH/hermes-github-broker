@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -87,6 +88,32 @@ test('branch.push names base-unavailable when the checkout lacks the remote defa
 
   // Fetching the object alone, without moving any local ref, is enough.
   g(r.work, 'fetch', '-q', r.bare, 'main');
+  const retried = await push({sha, operationId: randomUUID()});
+  assert.equal(retried.ok, true, JSON.stringify(retried));
+  assert.equal(r.remote('feat/x'), sha);
+});
+
+test('branch.push refuses without a reason when the git probe fails although the checkout holds both remote tips', async t => {
+  let breaking = true, broke = 0;
+  // After the remote tips are read and before they are probed, the broker's clean repository stops being one:
+  // git fails there, which says nothing about the objects.
+  const { r, root, push, server } = await pushSetup(t, 'codex', {beforeBaseRead: () => {
+    if (breaking) for (const name of fs.readdirSync(root).filter(n => n.startsWith('hermes-github-broker-'))) { fs.rmSync(path.join(root, name, 'HEAD'));broke++; }
+  }});
+  const oldHead = r.commit('src/old.txt', email(1));
+  g(r.work, 'push', '-q', r.bare, `${oldHead}:${topic}`);
+  const sha = r.commit('src/update.txt', email(1));
+  for (const tip of [r.main, oldHead]) assert.equal(g(r.work, 'cat-file', '-t', tip), 'commit');
+
+  const result = await push({sha});
+  assert.equal(broke, 1);
+  assert.equal(result.error, 'target-refused');
+  assert.equal(result.reason, undefined);
+  assert.equal(r.remote('feat/x'), oldHead);
+  assert.equal(server.refused + server.authorized.length, 0);
+
+  // The same push with a working probe is admitted: the probe failure alone caused the refusal.
+  breaking = false;
   const retried = await push({sha, operationId: randomUUID()});
   assert.equal(retried.ok, true, JSON.stringify(retried));
   assert.equal(r.remote('feat/x'), sha);

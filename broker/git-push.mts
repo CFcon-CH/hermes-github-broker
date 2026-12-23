@@ -60,7 +60,7 @@ function git(cwd:string, args:string[], env:NodeJS.ProcessEnv=gitEnv()):string|u
   try { return execFileSync(exe,args,{cwd,env,encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:16*1024*1024,stdio:['ignore','pipe','ignore']}).trim(); }
   catch { return undefined; }
 }
-export type CleanRepo = {dir:string; toplevel:string; git:Git; read:Read; dispose:()=>void};
+export type CleanRepo = {dir:string; toplevel:string; git:Git; read:Read; types:(shas:string[])=>string[]|undefined; dispose:()=>void};
 // Commit-graph files of an alternate object store would be trusted for parents during
 // traversal, so a crafted one could hide a foreign ancestor; bitmaps likewise describe
 // reachability. Both are off. Git still does not verify object hashes on read, so the
@@ -94,7 +94,13 @@ export function cleanRepo(cwd:string, root:string, sha:string):CleanRepo {
     /* c8 ignore next */ // cat-file --batch reports missing objects inline; only a crashed git throws.
     catch { return undefined; }
   };
-  return {dir,toplevel,dispose,read,git:args=>git(dir,['--git-dir',dir,...args],cleanEnv(dir))};
+  // One line per object: its type, or `<sha> missing`. Any failure of the git child is no answer, never an absent object.
+  const types:CleanRepo['types']=shas=>{
+    const exe=trustedGit();
+    try { return execFileSync(exe,['--git-dir',dir,'cat-file','--batch-check=%(objecttype)'],{cwd:dir,env:cleanEnv(dir),input:`${shas.join('\n')}\n`,encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:1024*1024,stdio:['pipe','pipe','ignore']}).trim().split('\n'); }
+    catch { return undefined; }
+  };
+  return {dir,toplevel,dispose,read,types,git:args=>git(dir,['--git-dir',dir,...args],cleanEnv(dir))};
 }
 /**
  * The broker-owned bare repository of cleanRepo, without objects of its own; `objects` (an absolute
@@ -191,8 +197,11 @@ export const pushHandler: Handler = {
       // Both bases come from GitHub's readback, never from a ref of the caller's checkout.
       const current=await remoteSha(c,branch,sha,'target-refused'), base=await remoteSha(c,main,sha,'target-refused');
       if (!base) fail('target-refused');
-      // A remote tip whose object the checkout lacks is named, by existence alone: fetching that branch provides it.
-      if ([base,current].some(tip=>tip && repo.git(['cat-file','-e',tip])===undefined)) fail('target-refused','base-unavailable');
+      // A remote tip whose object the checkout lacks is named, only on git's own answer `<sha> missing`: fetching that
+      // branch provides it. A failed or timed out probe, or any other answer, proves nothing and refuses without a reason.
+      const tips=[base,current].filter(tip=>tip!==undefined), seen=repo.types(tips);
+      if (seen?.length!==tips.length || tips.some((tip,i)=>seen[i]!=='commit' && seen[i]!==`${tip} missing`)) fail('target-refused');
+      if (seen.some(type=>type!=='commit')) fail('target-refused','base-unavailable');
       // Bot authorship, workflows and fast-forward, enforced here independently of the runtime.
       /* c8 ignore next */ // Defensive: validatePolicy always sets authorEmails.
       checkRange(repo.git,repo.read,{sha,base,current,emails:c.identity.authorEmails ?? []});

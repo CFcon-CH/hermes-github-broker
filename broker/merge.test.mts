@@ -47,7 +47,9 @@ function setup(t:T, edit:(p:Record<string,any>)=>void=withMerge('rebase'), pr:Re
     if (job && !endpoint.search && (init?.method ?? 'GET')==='GET') {
       const id=Number(job[1]);
       responses.lookups.push(id);
-      return Promise.resolve(responses.jobs.has(id)?Response.json(responses.jobs.get(id)):Response.json({message:'Not Found'},{status:404}));
+      const answer=responses.jobs.get(id);
+      // A Response is sent as it is, so a test can answer with a body that is not JSON.
+      return Promise.resolve(answer instanceof Response?answer:responses.jobs.has(id)?Response.json(answer):Response.json({message:'Not Found'},{status:404}));
     }
     const commit=commits.get(endpoint.pathname.split('/').at(-1)!);
     if (endpoint.pathname.startsWith(`/repos/${slug}/commits/`) && commit && !endpoint.search) return Promise.resolve(Response.json(commit));
@@ -232,12 +234,15 @@ test('a job answer that does not prove a newer attempt of the same job refuses',
   for (const [detail,over] of cases) for (const runs of orders(failed,rerun)) await noMerge(attempts(t,runs,over),detail);
   // A green highest attempt on the lower ID refuses as well: the red run with the higher ID is not proven older.
   for (const runs of orders({...ci},{...ci,id:3,conclusion:'failure'})) await noMerge(attempts(t,runs,{2:{run_attempt:2},3:{run_attempt:1}}),'green lower ID');
-  // No answer at all, an answer that is not an object and an empty object refuse.
-  for (const answer of [undefined,null,[],{}]) for (const runs of orders(failed,rerun)) {
+  // No answer at all (404), an answer that is not an object and a body that is not JSON fail the transport; an empty object refuses.
+  const unusable:readonly [unknown,string][]=[[undefined,'transport-failed'],[null,'transport-failed'],[[],'transport-failed'],['{"id":3,','transport-failed'],[{},'target-refused']];
+  for (const [answer,error] of unusable) for (const runs of orders(failed,rerun)) {
     const s=attempts(t,runs);
-    if (answer===undefined) s.responses.jobs.delete(3); else s.responses.jobs.set(3,answer);
+    if (answer===undefined) s.responses.jobs.delete(3); else s.responses.jobs.set(3,typeof answer==='string'?new Response(answer):answer);
     const result=await s.merge();
     assert.equal(result.ok,false,JSON.stringify(answer));
+    assert.equal(result.error,error,JSON.stringify(answer));
+    assert.ok(s.responses.lookups.includes(3),JSON.stringify(answer));
     assert.equal(s.puts().length,0);
     assert.deepEqual(s.receipts(),[]);
   }

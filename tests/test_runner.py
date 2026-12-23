@@ -509,6 +509,19 @@ def test_a_failure_with_the_brokers_fixed_codes_is_passed_on(config, child, brok
     assert result == {'ok': False, 'error': 'outcome-unknown', 'operationId': child.calls[0].request['operationId'], **extra}
 
 
+def test_a_refused_branch_push_passes_on_the_reason_base_unavailable(config, child, broker, tmp_path):
+    def answer(request):
+        return 1, json.dumps({'ok': False, 'error': 'target-refused', 'operationId': request['operationId'],
+                              'reason': 'base-unavailable'}).encode()
+    child.answer = answer
+    checkout = tmp_path / 'work'
+    checkout.mkdir()
+    args = {'repository': REPO, 'checkout': str(checkout), 'branch': 'feat/x', 'sha': SHA}
+    result = json.loads(invoke('github_branch_push', args, config(settings(broker))))
+    assert result == {'ok': False, 'error': 'target-refused', 'operationId': child.calls[0].request['operationId'],
+                      'reason': 'base-unavailable'}
+
+
 @pytest.mark.parametrize('error', ['made-up-error', 'broker-timeout', 'Outcome-unknown', 'outcome-unknown ', ''])
 def test_a_failure_with_an_error_outside_the_brokers_codes_is_broker_failed(config, child, broker, error):
     def answer(request):
